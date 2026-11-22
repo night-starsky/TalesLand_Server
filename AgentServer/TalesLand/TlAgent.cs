@@ -110,6 +110,42 @@ namespace TalesLand
 		private const int RelayPort = 9503;
 		private const int DefaultRaceMap = 1;
 		private const int GameKindFarm = 53;
+
+		// v32: the TalesBook / farm collection ("童話書") item list.
+		//
+		// The book itself is client-side data: tr1.pkg holds
+		//   gui\Total\UserBook.gui            + UserBook_FarmListDlg.gui
+		//   gui\Total\UserBook_CardBookDlg.gui + UserBook_CardDlg.gui
+		//   gui\Total\UserBook_BackGround.gui
+		// and tr4.pkg holds the 90 entry definitions
+		//   script\EssenNewFarmCollectionInfo.txt   (UTF-16 CSV)
+		//     //fdFarmItemDesc,fdCategory,fdCollectionPath,fdDesc,fdModelName
+		//     1900,1,"豆畑から収穫可能","...","Pl_field19"
+		// i.e. every asset is present, so "the book will not open" was never a
+		// missing-resource problem -- it was the server answering 423 with a
+		// bare U32(0), i.e. "you have collected 0 entries".
+		//
+		// Client handler for 424 is 0x955F94 (table base 0x963E38, index 424):
+		//   0x955F9D 0x920270  -> u32 count
+		//   0x955FBF cmp count, 0 / jbe 0x956030        ; 0 rows = empty book
+		//   loop:
+		//   0x955FD0 0x920270  -> u32 itemId
+		//   0x955FDE 0x919540  -> u8  flag  (0x919540 = cmp al,1 / sete)
+		//   0x955FF8 0x931530     builds {u32 itemId; u8 flag;}
+		//   0x956020 0x492250     push_back
+		//   0x956051 [vtbl+0x300] hands the finished list to the book dialog
+		// So the payload is: u32 count, then count * (u32 itemId, u8 flag).
+		private static readonly int[] FarmCollectionIds = new int[]
+		{
+			1900, 2142, 2172, 1901, 2143, 2173, 1902, 2144, 2174, 1903, 2145, 2175,
+			1904, 2146, 2176, 1905, 2147, 2177, 1906, 2148, 2178, 1907, 2149, 2179,
+			1908, 2150, 2180, 1909, 2151, 2181, 1910, 2152, 2182, 1911, 2153, 2183,
+			1912, 2154, 2184, 1913, 2155, 2185, 1914, 2156, 2186, 1915, 2157, 2187,
+			1916, 2158, 2188, 1917, 2159, 2189, 1918, 2160, 2190, 1919, 2161, 2191,
+			1920, 2162, 2192, 1921, 2163, 2193, 1922, 2164, 2194, 1923, 2165, 2195,
+			1924, 2166, 2196, 1925, 2167, 2197, 1926, 2168, 2198, 1927, 2169, 2199,
+			1928, 2170, 2200, 1929, 2171, 2201
+		};
 		private const int MakeRoomFailAlready = 2;
 		private const int MakeRoomFailOther = 7;
 		private const int EnterRoomFailed = 63;
@@ -195,7 +231,8 @@ namespace TalesLand
 			(int)TlAgentPacket.GET_QUEST_STATE_EX_REQ, (int)TlAgentPacket.GET_QUEST_STATE_EX_OK,
 			(int)TlAgentPacket.GET_NEW_QUEST_STATE_REQ, (int)TlAgentPacket.GET_NEW_QUEST_STATE_OK,
 			(int)TlAgentPacket.CHALLENGE_SUBJECT_INFO_REQ, (int)TlAgentPacket.CHALLENGE_SUBJECT_INFO_ACK,
-			(int)TlAgentPacket.MY_FARM_COLLECTION_LIST_REQ, (int)TlAgentPacket.MY_FARM_COLLECTION_LIST_OK,
+			// MY_FARM_COLLECTION_LIST_REQ/OK used to live here (bare U32 0).
+			// v32 gives it a real handler -- see FarmCollectionBody.
 			(int)TlAgentPacket.UNK_427, (int)TlAgentPacket.UNK_428,
 			(int)TlAgentPacket.UNK_429, (int)TlAgentPacket.UNK_430,
 			(int)TlAgentPacket.EMBLEM_USER_INFO_REQ, (int)TlAgentPacket.EMBLEM_USER_INFO_RESULT_OK,
@@ -1503,6 +1540,15 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_REQ)
 			{
 				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_OK).U32(0).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.MY_FARM_COLLECTION_LIST_REQ)
+			{
+				// v32: the TalesBook / farm collection. Was falling into
+				// EmptyU32Lists below, which answered "0 collected entries"
+				// and left the book blank.
+				Send(stream, link, new TlWriter((int)TlAgentPacket.MY_FARM_COLLECTION_LIST_OK)
+					.Bytes(FarmCollectionBody()).Payload());
 				return;
 			}
 			for (int i = 0; i < EmptyU32Lists.Length; i += 2)
@@ -4543,6 +4589,37 @@ namespace TalesLand
 
 		private static readonly System.Text.Encoding Big5 =
 			System.Text.Encoding.GetEncoding(950);
+
+		/// <summary>
+		/// MY_FARM_COLLECTION_LIST_OK (424) body: u32 count, then
+		/// count * (u32 itemId, u8 flag). See FarmCollectionIds for the
+		/// client-side proof of the layout.
+		///
+		/// friendopt.ini:
+		///   farmbook=all   (default) every entry flagged collected -> full book
+		///   farmbook=none  every entry flagged 0 (all "not yet collected")
+		///   farmbook=off   bare U32(0), the old (empty book) behaviour
+		/// </summary>
+		private static byte[] FarmCollectionBody()
+		{
+			string mode = FriendOpt("farmbook", "all").Trim().ToLowerInvariant();
+			if (mode == "off")
+			{
+				TlLog.Info("farm collection list -> off (bare U32 0, old behaviour)");
+				return TlWriter.Bare(8).U32(0).Payload();
+			}
+			bool have = mode != "none";
+			TlWriter w = TlWriter.Bare(16 + FarmCollectionIds.Length * 5);
+			w.U32((uint)FarmCollectionIds.Length);
+			for (int i = 0; i < FarmCollectionIds.Length; i++)
+			{
+				w.U32((uint)FarmCollectionIds[i]);
+				w.Bool(have);
+			}
+			TlLog.Info("farm collection list -> " + FarmCollectionIds.Length
+				+ " rows flag=" + (have ? 1 : 0) + " (farmbook=" + mode + ")");
+			return w.Payload();
+		}
 
 		private static void WriteFarm(TlWriter w, int unique, string name)
 		{
