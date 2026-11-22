@@ -1,0 +1,5510 @@
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+
+namespace TalesLand
+{
+	/// <summary>
+	/// TalesLand agent session. Speaks the opcode map in TlOpcodes.Generated.cs.
+	/// Layouts copied from the traced emulator handlers, not from the 2026 server.
+	/// </summary>
+	public static class TlAgentHost
+	{
+		private const int Seed = 0x5eed1234;
+		private const int FarmMapType = 1;
+		private const int FarmMaxPlayers = 20;
+		private const int ParkKind = 47;
+		private const int ParkMaxPlayers = 30;
+		private const int ParkMap = 33;
+		private const int ParkRoomId = 1;
+
+		// ---- 334 (FARM_ENVELOPE_ACK) sub-command numbers, recovered from the
+		// client's own dispatch:  eax = sub - 3;  idx = byte[0x953054 + eax];
+		// target = dword[0x952F40 + idx*4].  Only these are actually handled:
+		//   16 -> 0x94FDED   chat-farm list rows
+		//   18 -> 0x950A71   "my farm"  =  U32 result + Farm struct + U8 flag
+		// Sub 17 lands on the default case, i.e. the client NEVER asks for 18 --
+		// the server has to push it. This one packet is what fills the client's
+		// global myFarm block at 0xCB0DC0 + 0xA8D8; without it farmUniqueNum
+		// stays 0, gui\lobby\farm_pierofarmdlg.gui prints MSG_NO_KEEP_FARM and
+		// its join button falls through to the "buy a farm point" branch, which
+		// loads gui\farm\FarmTicketBuy.gui -- a file that does not exist in ANY
+		// package of this client build (tr1/tr2/tr3/material/scripts all
+		// enumerated). That is the "Cannot open file!" crash on the park clown
+		// and on the farm-list "enter farm" button.
+		private const int FarmMyFarmInfoAck = 18;
+
+		// Farm rental period. The client stores two FILETIMEs in the farm struct
+		// (+0x48 start, +0x50 end) and formats the second one as
+		// "%d%s %d%s %d%s" with ITEM_TIME_YEAR/MONTH/DAY at 0x8042E1. Sending 0
+		// makes the farm look like an expired rental.
+		private static readonly ulong FarmPeriodStart =
+			(ulong)new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
+		// Never-expiring rental. The client formats +0x50 with ITEM_TIME_YEAR /
+		// MONTH / DAY (0x804302) and hides the "renew" branch while it is in the
+		// future, so a far date is what makes every player look like they hold a
+		// permanent farm ticket. 2035 used to be enough; 2099 removes any doubt
+		// and still fits a FILETIME comfortably.
+		private static readonly ulong FarmPeriodEnd =
+			(ulong)new DateTime(2099, 12, 31, 0, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
+
+		// v31: the rental deadline is now "now + N days" (default 30) and it is
+		// expressed in UNIX MILLISECONDS, not FILETIME.
+		//
+		// Proof for the unit (client 0x805720 MyFarmJoin):
+		//   008059B3  call 0x639170
+		//   008059BA  call 0x639250          ; returns 64-bit "now" in EDX:EAX
+		//   008059BF  mov ebp, eax           ; now low
+		//   008059C1  mov [esp+0x14], edx    ; now high
+		//   008059E4  mov ecx, [esi+0xA920]  ; farm +0x48 low
+		//   008059EA  mov eax, [esi+0xA924]  ; farm +0x48 high
+		//   008059F4  sub ecx, ebp
+		//   008059F6  sbb eax, ebx
+		//   008059F8  test eax,eax
+		//   008059FA  jg  0x805A55           ; deadline - now > 0 -> OK
+		//   008059FC  jl  0x805A02           ; < 0 -> MSG_FARM_EXPIRED_PERIOD
+		// and inside 0x639250:
+		//   call [0xaf0254]                  ; GetSystemTimeAsFileTime(&ft)
+		//   sub  ft, [0xC1C328]              ; 0x019DB1DED53E8000
+		//   call 0x9FCA80(ft, 10000)         ; /10000  -> milliseconds
+		// 0x019DB1DED53E8000 == 116444736000000000 == the unix epoch as FILETIME,
+		// so the subtraction yields **unix milliseconds**. Same unit the profile
+		// card wants: a 0 there renders as 1970-01-01 09:00 JST, which is exactly
+		// unix 0 in a UTC+9 client.
+		//
+		// Why not 2099 / ulong.MaxValue: the client feeds these values straight
+		// into its date formatter. A value near 0xFFFFFFFFFFFFFFFF came out as
+		// year ~60000 and killed the profile card (v22/v24 crash). now+30d is a
+		// plain near-future timestamp and survives formatting.
+		//
+		// friendopt.ini:  farmdays=30   (1..3650, default 30)
+		private static int FarmDays()
+		{
+			int parsed;
+			if (int.TryParse(FriendOpt("farmdays", "30").Trim(), out parsed)
+				&& parsed > 0 && parsed <= 3650)
+			{
+				return parsed;
+			}
+			return 30;
+		}
+
+		/// <summary>
+		/// Farm rental deadline = now + farmdays, in unix milliseconds.
+		/// This is what myFarm+0x48 (manager+0xA920) must hold.
+		/// </summary>
+		private static ulong FarmDeadlineUnixMs()
+		{
+			return (ulong)(DateTime.UtcNow.AddDays(FarmDays()) - UnixEpoch).TotalMilliseconds;
+		}
+
+		private static readonly DateTime UnixEpoch =
+			new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+		// false = never answer the chat farm list poll (12/15). The client keeps the
+		// rows it registered itself from the 725 success path. See HandleFarm.
+		private const bool ReplyEmptyFarmList = false;
+		private const int RelayPort = 9503;
+		private const int DefaultRaceMap = 1;
+		private const int GameKindFarm = 53;
+		private const int MakeRoomFailAlready = 2;
+		private const int MakeRoomFailOther = 7;
+		private const int EnterRoomFailed = 63;
+		private const int EnterRoomMissing = 1;
+		private const int EnterRoomFull = 4;
+		private const int EnterRoomPassword = 7;
+		private const int LicenseStartFailed = 84;
+		private const int HellEntryLicense = 1;
+		private const int StarterLeaseDays = 30;
+
+		private static readonly object SendLock = new object();
+		private static readonly List<Live> Lives = new List<Live>();
+		private static readonly Dictionary<int, string> Online = new Dictionary<int, string>();
+		private static readonly HashSet<int> InRoom = new HashSet<int>();
+		private static readonly HashSet<int> InPark = new HashSet<int>();
+		private static readonly object RoomsLock = new object();
+		private static readonly Dictionary<int, GameRoom> Rooms = new Dictionary<int, GameRoom>();
+		private static TlDb Database;
+
+		private sealed class Live
+		{
+			public NetworkStream Stream;
+			public TlLink Link;
+			public int UserNum;
+			public string Name;
+			public Session Session;
+		}
+
+		private sealed class Seat
+		{
+			public int UserNum;
+			public int Index;
+			public string Name;
+			public byte[] Card;
+			public int Team;
+			public bool Ready;
+		}
+
+		private sealed class GameRoom
+		{
+			public int Id;
+			public int Kind;
+			public int Max;
+			public string Title;
+			public string Password;
+			public bool Team;
+			public bool Tread;
+			public bool Item;
+			public int Map;
+			public int Master;
+			public bool Loading;
+			public bool ResultSent;
+			public bool ReturnArmed;
+			public Timer GoalWindow;
+			public readonly HashSet<int> Loaded = new HashSet<int>();
+			public readonly List<GoalMark> Goals = new List<GoalMark>();
+			public readonly List<Seat> Seats = new List<Seat>();
+		}
+
+		private sealed class GoalMark
+		{
+			public int UserNum;
+			public int Index;
+			public uint Milliseconds;
+		}
+
+		private sealed class RoomNote
+		{
+			public NetworkStream Stream;
+			public TlLink Link;
+			public byte[] Payload;
+		}
+
+		public sealed class OnlineUser
+		{
+			public int UserNum { get; set; }
+			public string Name { get; set; }
+		}
+
+		private static readonly int[] EmptyU32Lists = new int[]
+		{
+			(int)TlAgentPacket.CHAOS_CHANNEL_GET_ALL_USER_POINT_INFO_REQ, (int)TlAgentPacket.CHAOS_CHANNEL_GET_ALL_USER_POINT_INFO_OK,
+			(int)TlAgentPacket.GET_QUEST_STATE_EX_REQ, (int)TlAgentPacket.GET_QUEST_STATE_EX_OK,
+			(int)TlAgentPacket.GET_NEW_QUEST_STATE_REQ, (int)TlAgentPacket.GET_NEW_QUEST_STATE_OK,
+			(int)TlAgentPacket.CHALLENGE_SUBJECT_INFO_REQ, (int)TlAgentPacket.CHALLENGE_SUBJECT_INFO_ACK,
+			(int)TlAgentPacket.MY_FARM_COLLECTION_LIST_REQ, (int)TlAgentPacket.MY_FARM_COLLECTION_LIST_OK,
+			(int)TlAgentPacket.UNK_427, (int)TlAgentPacket.UNK_428,
+			(int)TlAgentPacket.UNK_429, (int)TlAgentPacket.UNK_430,
+			(int)TlAgentPacket.EMBLEM_USER_INFO_REQ, (int)TlAgentPacket.EMBLEM_USER_INFO_RESULT_OK,
+			(int)TlAgentPacket.EMBLEM_MISSION_USER_INFO_REQ, (int)TlAgentPacket.EMBLEM_MISSION_USER_INFO_RESULT_OK
+		};
+
+		private static readonly int[] ResultThenEmpty = new int[]
+		{
+			(int)TlAgentPacket.GET_ITEMMSG_REQ, (int)TlAgentPacket.GET_ITEMMSG_ACK,
+			(int)TlAgentPacket.EXTRA_ABILITIES_REQ, (int)TlAgentPacket.EXTRA_ABILITIES_FAILED,
+			(int)TlAgentPacket.QUEST_GET_ALL_STATE_REQ, (int)TlAgentPacket.QUEST_GET_ALL_STATE_ACK
+		};
+
+		public static void Start(string host, int port, string connectionString)
+		{
+			TlDb db = new TlDb(connectionString);
+			Database = db;
+			IPAddress ip = IPAddress.Parse(host);
+			AdvertisedHost = host;
+			TlCommunityHost.Start();
+			TlListen.Serve("TalesLand-Agent", ip, port, delegate(NetworkStream stream, string remote)
+			{
+				Run(stream, remote, db);
+			});
+		}
+
+		private static string AdvertisedHost = "127.0.0.1";
+
+		private sealed class Session
+		{
+			public int? AccountId;
+			public int? CharacterSetNum;
+			public int? PlayedModel;
+			public bool SeedConsumed;
+			public ulong ClockAnchor;
+			public DateTime ClockAtUtc;
+			public int? GameIndex;
+			public int RoomId;
+			public int MiniMap;
+			public readonly Dictionary<int, int> MiniScores = new Dictionary<int, int>();
+			public int CapsuleItem;
+			public int CapsuleMachine;
+			public int LicenseType;
+			public int LicenseMission;
+			public int TimeAttackMap;
+			public byte[] PendingSuit;
+			public byte[] UdpBlock;
+		}
+
+		private static void Run(NetworkStream stream, string remote, TlDb db)
+		{
+			TlLink link = new TlLink();
+			Session session = new Session();
+			Live live = new Live { Stream = stream, Link = link, Session = session };
+			lock (SendLock)
+			{
+				Lives.Add(live);
+			}
+			byte[] buf = new byte[8192];
+			TlLog.Info("connected");
+			try
+			{
+			while (true)
+			{
+				int n = stream.Read(buf, 0, buf.Length);
+				if (n <= 0)
+				{
+					return;
+				}
+				byte[] chunk = new byte[n];
+				Buffer.BlockCopy(buf, 0, chunk, 0, n);
+				string fatal;
+				List<byte[]> payloads = link.Receive(chunk, out fatal);
+				if (fatal != null)
+				{
+					TlLog.Warn("agent framing " + fatal);
+					return;
+				}
+				foreach (byte[] payload in payloads)
+				{
+					int op;
+					int size;
+					if (!TlOpcode.TryRead(payload, 0, out op, out size))
+					{
+						continue;
+					}
+					TlReader reader = new TlReader(payload, size);
+					Handle(stream, link, db, session, remote, op, reader);
+				}
+			}
+			}
+			finally
+			{
+				int gone = 0;
+				lock (SendLock)
+				{
+					Lives.Remove(live);
+					if (live.UserNum > 0)
+					{
+						bool replaced = false;
+						foreach (Live other in Lives)
+						{
+							if (other.UserNum == live.UserNum)
+							{
+								replaced = true;
+								break;
+							}
+						}
+						if (!replaced)
+						{
+							Online.Remove(live.UserNum);
+							InRoom.Remove(live.UserNum);
+							InPark.Remove(live.UserNum);
+							gone = live.UserNum;
+						}
+					}
+				}
+				if (gone > 0)
+				{
+					SendRoomNotes(TakeSeat(gone));
+				}
+			}
+		}
+
+		public static string OnlineSummary()
+		{
+			lock (SendLock)
+			{
+				int users = Online.Count;
+				string names = "";
+				if (users > 0)
+				{
+					names = " " + string.Join(", ", new List<string>(Online.Values).ToArray());
+				}
+				return "ShowInfo - user(" + users + "), room(" + InRoom.Count + "), parkroom(" + InPark.Count + ")" + names;
+			}
+		}
+
+		public static void ReloadServerSettings()
+		{
+			if (Database == null)
+			{
+				throw new InvalidOperationException("Agent is not started");
+			}
+			Database.ReloadSettings();
+			byte[] payload = ServerSettings(Database);
+			Live[] copy;
+			lock (SendLock)
+			{
+				copy = Lives.ToArray();
+			}
+			foreach (Live live in copy)
+			{
+				try
+				{
+					Send(live.Stream, live.Link, payload);
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("settings push failed: " + ex.Message);
+				}
+			}
+			TlLog.Info("reloaded tblServerSettingInfo " + Database.ClientSettings.Count);
+		}
+
+		public static int ReloadMaps()
+		{
+			if (Database == null)
+			{
+				throw new InvalidOperationException("Agent is not started");
+			}
+			int maps = Database.CountMaps();
+			TlLog.Info("reloaded tblmapinfo " + maps);
+			return maps;
+		}
+
+		public static List<OnlineUser> OnlineUsers()
+		{
+			List<OnlineUser> list = new List<OnlineUser>();
+			lock (SendLock)
+			{
+				foreach (Live live in Lives)
+				{
+					if (live.UserNum <= 0)
+					{
+						continue;
+					}
+					list.Add(new OnlineUser
+					{
+						UserNum = live.UserNum,
+						Name = string.IsNullOrEmpty(live.Name) ? ("user " + live.UserNum) : live.Name
+					});
+				}
+			}
+			return list;
+		}
+
+		public static bool DisconnectUser(int userNum)
+		{
+			List<NetworkStream> streams = new List<NetworkStream>();
+			lock (SendLock)
+			{
+				for (int i = Lives.Count - 1; i >= 0; i--)
+				{
+					if (Lives[i].UserNum != userNum)
+					{
+						continue;
+					}
+					streams.Add(Lives[i].Stream);
+					Lives.RemoveAt(i);
+				}
+				if (streams.Count > 0)
+				{
+					Online.Remove(userNum);
+					InRoom.Remove(userNum);
+					InPark.Remove(userNum);
+				}
+			}
+			foreach (NetworkStream stream in streams)
+			{
+				try
+				{
+					stream.Close();
+				}
+				catch (Exception)
+				{
+				}
+			}
+			return streams.Count > 0;
+		}
+
+		private static void MarkOnline(Session session, NetworkStream stream, int userNum, string name)
+		{
+			if (userNum <= 0)
+			{
+				return;
+			}
+			session.AccountId = userNum;
+			string shown = string.IsNullOrEmpty(name) ? ("user " + userNum) : name;
+			lock (SendLock)
+			{
+				Online[userNum] = shown;
+				foreach (Live live in Lives)
+				{
+					if (live.Stream == stream)
+					{
+						live.UserNum = userNum;
+						live.Name = shown;
+						break;
+					}
+				}
+			}
+		}
+
+		private static void SendRoomNotes(List<RoomNote> notes)
+		{
+			if (notes == null)
+			{
+				return;
+			}
+			foreach (RoomNote note in notes)
+			{
+				try
+				{
+					Send(note.Stream, note.Link, note.Payload);
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("room notify failed: " + ex.Message);
+				}
+			}
+		}
+
+		private static List<RoomNote> NotesFor(List<int> users, byte[] payload)
+		{
+			List<RoomNote> notes = new List<RoomNote>();
+			if (payload == null || users == null || users.Count == 0)
+			{
+				return notes;
+			}
+			lock (SendLock)
+			{
+				foreach (Live live in Lives)
+				{
+					if (live.Stream == null || live.Link == null || !users.Contains(live.UserNum))
+					{
+						continue;
+					}
+					notes.Add(new RoomNote { Stream = live.Stream, Link = live.Link, Payload = payload });
+				}
+			}
+			return notes;
+		}
+
+		private static void ClearSeatSession(int userNum)
+		{
+			lock (SendLock)
+			{
+				foreach (Live live in Lives)
+				{
+					if (live.UserNum == userNum && live.Session != null)
+					{
+						live.Session.GameIndex = null;
+						live.Session.RoomId = 0;
+					}
+				}
+			}
+		}
+
+		private static bool Seated(int userNum)
+		{
+			foreach (GameRoom room in Rooms.Values)
+			{
+				foreach (Seat seat in room.Seats)
+				{
+					if (seat.UserNum == userNum)
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		private static bool HasIndex(GameRoom room, int index)
+		{
+			foreach (Seat seat in room.Seats)
+			{
+				if (seat.Index == index)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		private static bool RoomMatches(GameRoom room, int battle, int tread, int item)
+		{
+			if (battle == 0 && !room.Team)
+			{
+				return false;
+			}
+			if (battle == 1 && room.Team)
+			{
+				return false;
+			}
+			if (tread == 0 && !room.Tread)
+			{
+				return false;
+			}
+			if (tread == 1 && room.Tread)
+			{
+				return false;
+			}
+			if (item == 0 && !room.Item)
+			{
+				return false;
+			}
+			if (item == 1 && room.Item)
+			{
+				return false;
+			}
+			return true;
+		}
+
+		private static byte[] EnterRoomFail(int reason, bool extra)
+		{
+			TlWriter w = new TlWriter((int)TlAgentPacket.ENTER_ROOM_ACK).U32(EnterRoomFailed).U8(reason);
+			if (extra)
+			{
+				w.U8(0);
+			}
+			return w.Payload();
+		}
+
+		private static List<RoomNote> TakeSeat(int userNum)
+		{
+			int index = -1;
+			int master = -1;
+			int roomId = 0;
+			List<int> others = new List<int>();
+			lock (RoomsLock)
+			{
+				GameRoom found = null;
+				Seat seat = null;
+				foreach (GameRoom room in Rooms.Values)
+				{
+					foreach (Seat one in room.Seats)
+					{
+						if (one.UserNum == userNum)
+						{
+							found = room;
+							seat = one;
+							break;
+						}
+					}
+					if (found != null)
+					{
+						break;
+					}
+				}
+				if (found == null)
+				{
+					return new List<RoomNote>();
+				}
+				index = seat.Index;
+				found.Seats.Remove(seat);
+				foreach (Seat one in found.Seats)
+				{
+					others.Add(one.UserNum);
+				}
+				if (found.Seats.Count == 0)
+				{
+					Rooms.Remove(found.Id);
+				}
+				else
+				{
+					roomId = found.Id;
+				}
+				if (roomId != 0 && index == found.Master)
+				{
+					int next = int.MaxValue;
+					foreach (Seat one in found.Seats)
+					{
+						if (one.Index < next)
+						{
+							next = one.Index;
+						}
+					}
+					found.Master = next;
+					master = next;
+				}
+			}
+			ClearSeatSession(userNum);
+			List<RoomNote> notes = NotesFor(others, new TlWriter((int)TlAgentPacket.WAIT_PLAYER_OUT).U8(index).Payload());
+			if (master >= 0)
+			{
+				notes.AddRange(NotesFor(others, new TlWriter((int)TlAgentPacket.SET_MASTER).U8(master).Payload()));
+				TlLog.Info("room master moved to " + master);
+			}
+			if (roomId != 0)
+			{
+				notes.AddRange(FinishLoadNotes(roomId));
+				notes.AddRange(FinishRaceNotes(roomId));
+			}
+			return notes;
+		}
+
+		private static List<RoomNote> FinishLoadNotes(int roomId)
+		{
+			List<int> users = new List<int>();
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (!Rooms.TryGetValue(roomId, out room) || !room.Loading || room.Seats.Count == 0)
+				{
+					return new List<RoomNote>();
+				}
+				foreach (Seat seat in room.Seats)
+				{
+					if (!room.Loaded.Contains(seat.UserNum))
+					{
+						return new List<RoomNote>();
+					}
+					users.Add(seat.UserNum);
+				}
+				room.Loading = false;
+				room.Loaded.Clear();
+			}
+			// CGameClock is cleared to 0 by the loading-end packet and then counts frames at 60Hz.
+			// A wall-clock tick leaves the start gate waiting for that many frames.
+			const uint startFrame = 90;
+			List<RoomNote> notes = NotesFor(users, new TlWriter((int)TlAgentPacket.ALL_USER_END_LOADING).Payload());
+			notes.AddRange(NotesFor(users, new TlWriter((int)TlAgentPacket.START_GAME_RES).U32(startFrame).U32(0).Payload()));
+			TlLog.Info("room load done start frame " + startFrame);
+			return notes;
+		}
+
+		private static List<RoomNote> FinishRaceNotes(int roomId)
+		{
+			List<int> users = new List<int>();
+			List<GoalMark> goals = new List<GoalMark>();
+			List<Seat> seats = new List<Seat>();
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (!Rooms.TryGetValue(roomId, out room) || room.ResultSent || room.Seats.Count == 0 || room.Goals.Count == 0)
+				{
+					return new List<RoomNote>();
+				}
+				room.ResultSent = true;
+				goals.AddRange(room.Goals);
+				seats.AddRange(room.Seats);
+				foreach (Seat seat in room.Seats)
+				{
+					users.Add(seat.UserNum);
+				}
+			}
+			byte[] result = GameResult(goals, seats);
+			TlLog.Info("room result players " + seats.Count);
+			return NotesFor(users, result);
+		}
+
+		private static void NoteGoalWindow(int roomId)
+		{
+			bool all = false;
+			bool first = false;
+			uint anchor = 0;
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (!Rooms.TryGetValue(roomId, out room) || room.ResultSent)
+				{
+					return;
+				}
+				int done = room.Goals.Count;
+				all = room.Seats.Count > 0 && done >= room.Seats.Count;
+				first = done == 1 && room.GoalWindow == null;
+				if (first && room.Goals.Count > 0)
+				{
+					anchor = room.Goals[0].Milliseconds;
+				}
+			}
+			if (all)
+			{
+				PublishResult(roomId);
+				return;
+			}
+			if (!first)
+			{
+				return;
+			}
+			List<int> users = RoomUsers(roomId);
+			if (users.Count > 0)
+			{
+				// The countdown UI starts only from this packet. The u32 is the finisher's race
+				// clock in milliseconds, so the digits open on 10 and tick down with the race.
+				byte[] henry = new TlWriter((int)TlAgentPacket.START_TIME_OUT_COUNT).U32(anchor).U8(10).Payload();
+				SendRoomNotes(NotesFor(users, henry));
+				TlLog.Info("room henry " + anchor + " sec 10");
+			}
+			// Henry's count shows 10, then keeps moving for a short settle, so the window is 12 seconds.
+			Timer window = new Timer(delegate(object state) { PublishResult(roomId); }, null, 12000, Timeout.Infinite);
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (!Rooms.TryGetValue(roomId, out room) || room.ResultSent)
+				{
+					window.Dispose();
+					return;
+				}
+				if (room.GoalWindow != null)
+				{
+					room.GoalWindow.Dispose();
+				}
+				room.GoalWindow = window;
+			}
+			TlLog.Info("room goal window 12s");
+		}
+
+		private static void PublishResult(int roomId)
+		{
+			List<RoomNote> notes = FinishRaceNotes(roomId);
+			if (notes.Count == 0)
+			{
+				return;
+			}
+			SendRoomNotes(notes);
+			bool arm = false;
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (Rooms.TryGetValue(roomId, out room) && !room.ReturnArmed)
+				{
+					room.ReturnArmed = true;
+					arm = true;
+					if (room.GoalWindow != null)
+					{
+						room.GoalWindow.Dispose();
+						room.GoalWindow = null;
+					}
+				}
+			}
+			if (arm)
+			{
+				new Timer(delegate(object state) { ReturnToRoom(roomId); }, null, 8000, Timeout.Infinite);
+			}
+		}
+
+		private static void ReturnToRoom(int roomId)
+		{
+			List<int> users = RoomUsers(roomId);
+			if (users.Count == 0)
+			{
+				return;
+			}
+			// 694 asks to leave. The frame only leaves once the result board has finished and this
+			// empty notify has armed the room-result flag. Without it the board stays up.
+			SendRoomNotes(NotesFor(users, new TlWriter((int)TlAgentPacket.EMBLEM_ROOM_RESULT_FOR_MISSION_CHECK_NOTIFY).Payload()));
+			SendRoomNotes(NotesFor(users, new TlWriter((int)TlAgentPacket.MOVE_TO_GAME_ROOM).Payload()));
+			TlLog.Info("room back " + roomId);
+		}
+
+		private static byte[] GameResult(List<GoalMark> goals, List<Seat> seats)
+		{
+			goals.Sort(delegate(GoalMark a, GoalMark b) { return a.Milliseconds.CompareTo(b.Milliseconds); });
+			List<Seat> order = new List<Seat>();
+			foreach (GoalMark goal in goals)
+			{
+				foreach (Seat seat in seats)
+				{
+					if (seat.UserNum == goal.UserNum)
+					{
+						order.Add(seat);
+						break;
+					}
+				}
+			}
+			foreach (Seat seat in seats)
+			{
+				bool listed = false;
+				foreach (Seat have in order)
+				{
+					if (have.UserNum == seat.UserNum)
+					{
+						listed = true;
+						break;
+					}
+				}
+				if (!listed)
+				{
+					order.Add(seat);
+				}
+			}
+			TlWriter w = new TlWriter((int)TlAgentPacket.UNK_683);
+			w.Bool(false).Bool(false).U8(order.Count);
+			int place = 1;
+			foreach (Seat seat in order)
+			{
+				uint ms = 3600000;
+				foreach (GoalMark goal in goals)
+				{
+					if (goal.UserNum == seat.UserNum)
+					{
+						ms = goal.Milliseconds;
+						break;
+					}
+				}
+				// The client stores this first u32 as the result time and sorts the board by it.
+				// The next u16 is the EXP the result row shows and adds. The u16 after the time is the TR.
+				bool finished = ms != 3600000;
+				int exp = RaceExp(place, finished);
+				int tr = RaceTr(place, finished);
+				w.U32(ms).U8(place).U8(seat.Index);
+				w.U16(exp);
+				w.U32(ms).U16(tr).U32(0).U32(0).U32(0);
+				if (Database != null)
+				{
+					Database.AddPlayReward(seat.UserNum, exp, tr);
+				}
+				TlLog.Info("room reward user " + seat.UserNum + " place " + place + " exp " + exp + " tr " + tr);
+				w.U8(0).U8(0).U16(0).U16(0).U32(0);
+				// One entry in each list so the result screen has a row object to read.
+				w.U32(1).U32(0).U32(1).U32(0).Zeros(28).U32(0);
+				place++;
+			}
+			w.U32(0);
+			return w.Payload();
+		}
+
+		private static int RaceExp(int place, bool finished)
+		{
+			if (!finished)
+			{
+				return 15;
+			}
+			if (place <= 1)
+			{
+				return 100;
+			}
+			if (place == 2)
+			{
+				return 70;
+			}
+			if (place == 3)
+			{
+				return 50;
+			}
+			return 30;
+		}
+
+		private static int RaceTr(int place, bool finished)
+		{
+			if (!finished)
+			{
+				return 10;
+			}
+			if (place <= 1)
+			{
+				return 60;
+			}
+			if (place == 2)
+			{
+				return 40;
+			}
+			if (place == 3)
+			{
+				return 30;
+			}
+			return 20;
+		}
+
+		private static List<RoomNote> OpenRoom(int userNum, GameRoom room, byte[] card, string name)
+		{
+			List<KeyValuePair<int, int>> kicks = new List<KeyValuePair<int, int>>();
+			lock (RoomsLock)
+			{
+				List<GameRoom> existing = new List<GameRoom>(Rooms.Values);
+				foreach (GameRoom one in existing)
+				{
+					for (int i = one.Seats.Count - 1; i >= 0; i--)
+					{
+						if (one.Seats[i].UserNum == userNum)
+						{
+							one.Seats.RemoveAt(i);
+						}
+					}
+					if (one.Seats.Count == 0)
+					{
+						Rooms.Remove(one.Id);
+					}
+				}
+				GameRoom old;
+				if (Rooms.TryGetValue(room.Id, out old))
+				{
+					foreach (Seat seat in old.Seats)
+					{
+						kicks.Add(new KeyValuePair<int, int>(seat.UserNum, seat.Index));
+					}
+					Rooms.Remove(room.Id);
+				}
+				room.Seats.Clear();
+				room.Seats.Add(new Seat { UserNum = userNum, Index = 0, Name = name, Card = card });
+				Rooms[room.Id] = room;
+			}
+			List<RoomNote> notes = new List<RoomNote>();
+			foreach (KeyValuePair<int, int> kick in kicks)
+			{
+				ClearSeatSession(kick.Key);
+				notes.AddRange(NotesFor(new List<int> { kick.Key }, new TlWriter((int)TlAgentPacket.WAIT_PLAYER_OUT).U8(kick.Value).Payload()));
+			}
+			return notes;
+		}
+
+		private sealed class JoinResult
+		{
+			public byte[] Fail;
+			public readonly List<byte[]> Self = new List<byte[]>();
+			public List<RoomNote> Others = new List<RoomNote>();
+		}
+
+		private static JoinResult JoinRoom(Session session, TlCharacter me, int roomId, string password)
+		{
+			JoinResult result = new JoinResult();
+			int userNum = session.AccountId ?? 0;
+			string name = me != null ? me.Nickname : "";
+			List<int> others = new List<int>();
+			List<byte[]> present = new List<byte[]>();
+			GameRoom room = null;
+			int index = 0;
+			int master = 0;
+			byte[] card = null;
+			lock (RoomsLock)
+			{
+				if (Seated(userNum))
+				{
+					result.Fail = EnterRoomFail(MakeRoomFailAlready, false);
+					return result;
+				}
+				GameRoom found;
+				if (!Rooms.TryGetValue(roomId, out found) || found.Seats.Count == 0)
+				{
+					result.Fail = EnterRoomFail(EnterRoomMissing, false);
+					return result;
+				}
+				if (found.Seats.Count >= found.Max)
+				{
+					result.Fail = EnterRoomFail(EnterRoomFull, true);
+					return result;
+				}
+				if (!string.IsNullOrEmpty(found.Password) && found.Password != (password ?? ""))
+				{
+					result.Fail = EnterRoomFail(EnterRoomPassword, true);
+					return result;
+				}
+				while (HasIndex(found, index))
+				{
+					index++;
+				}
+				foreach (Seat seat in found.Seats)
+				{
+					others.Add(seat.UserNum);
+					present.Add(seat.Card);
+				}
+				card = NewRoomUser(userNum, name, me, index, session.UdpBlock);
+				found.Seats.Add(new Seat { UserNum = userNum, Index = index, Name = name, Card = card });
+				room = found;
+				master = found.Master;
+			}
+			session.GameIndex = index;
+			session.RoomId = room.Id;
+			result.Self.Add(new TlWriter((int)TlAgentPacket.ROOM_USER_LIST_CLEAR).Payload());
+			result.Self.Add(new TlWriter((int)TlAgentPacket.ROOM_USER_LIST).U32(0).Payload());
+			result.Self.Add(EnterMadeRoom(room.Kind, room.Max, room.Id, room.Map, room.Title, team: room.Team, tread: room.Tread, item: room.Item, myIndex: index));
+			result.Self.AddRange(present);
+			result.Self.Add(card);
+			result.Self.Add(new TlWriter((int)TlAgentPacket.SET_MASTER).U8(master).Payload());
+			result.Others = NotesFor(others, card);
+			return result;
+		}
+
+		private static JoinResult EnterShared(Session session, TlCharacter me, int roomId, int kind, int max, int map, string title, int farmUnique = 0)
+		{
+			JoinResult result = new JoinResult();
+			int userNum = session.AccountId ?? 0;
+			string name = me != null ? me.Nickname : "";
+			List<int> others = new List<int>();
+			List<byte[]> present = new List<byte[]>();
+			int index = 0;
+			int master = 0;
+			byte[] card = null;
+			lock (RoomsLock)
+			{
+				if (Seated(userNum))
+				{
+					result.Fail = EnterRoomFail(MakeRoomFailAlready, false);
+					return result;
+				}
+				GameRoom found;
+				if (!Rooms.TryGetValue(roomId, out found) || found.Seats.Count == 0)
+				{
+					found = new GameRoom
+					{
+						Id = roomId,
+						Kind = kind,
+						Max = max,
+						Title = title,
+						Password = "",
+						Map = map,
+						Master = 0
+					};
+					Rooms[roomId] = found;
+				}
+				if (found.Seats.Count >= found.Max)
+				{
+					result.Fail = EnterRoomFail(EnterRoomFull, true);
+					return result;
+				}
+				while (HasIndex(found, index))
+				{
+					index++;
+				}
+				foreach (Seat seat in found.Seats)
+				{
+					others.Add(seat.UserNum);
+					present.Add(seat.Card);
+				}
+				card = NewRoomUser(userNum, name, me, index, session.UdpBlock);
+				found.Seats.Add(new Seat { UserNum = userNum, Index = index, Name = name, Card = card });
+				if (found.Seats.Count == 1)
+				{
+					found.Master = index;
+				}
+				master = found.Master;
+			}
+			session.GameIndex = index;
+			session.RoomId = roomId;
+			result.Self.Add(new TlWriter((int)TlAgentPacket.ROOM_USER_LIST_CLEAR).Payload());
+			result.Self.Add(new TlWriter((int)TlAgentPacket.ROOM_USER_LIST).U32(0).Payload());
+			if (kind == GameKindFarm)
+			{
+				result.Self.Add(EnterFarmRoom(roomId, farmUnique > 0 ? farmUnique : userNum, title, me, index));
+			}
+			else
+			{
+				result.Self.Add(EnterMadeRoom(kind, max, roomId, map, title, false, false, false, index));
+			}
+			result.Self.AddRange(present);
+			result.Self.Add(card);
+			result.Self.Add(new TlWriter((int)TlAgentPacket.SET_MASTER).U8(master).Payload());
+			result.Others = NotesFor(others, card);
+			return result;
+		}
+
+		private static List<int> RoomUsers(int roomId)
+		{
+			List<int> users = new List<int>();
+			if (roomId <= 0)
+			{
+				return users;
+			}
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (!Rooms.TryGetValue(roomId, out room))
+				{
+					return users;
+				}
+				foreach (Seat seat in room.Seats)
+				{
+					users.Add(seat.UserNum);
+				}
+			}
+			return users;
+		}
+
+		private static byte[] RoomBrowser(int kind, int battle, int tread, int item, int page, int perPage)
+		{
+			if (perPage <= 0 || perPage > 30)
+			{
+				perPage = 9;
+			}
+			if (page < 0)
+			{
+				page = 0;
+			}
+			List<GameRoom> matched = new List<GameRoom>();
+			lock (RoomsLock)
+			{
+				foreach (GameRoom room in Rooms.Values)
+				{
+					if (room.Kind == kind && room.Seats.Count > 0 && RoomMatches(room, battle, tread, item))
+					{
+						matched.Add(room);
+					}
+				}
+			}
+			matched.Sort(delegate(GameRoom a, GameRoom b) { return a.Id.CompareTo(b.Id); });
+			int start = page * perPage;
+			int shown = start < matched.Count ? Math.Min(perPage, matched.Count - start) : 0;
+			TlWriter w = new TlWriter((int)TlAgentPacket.UNK_116).U8(kind).U32(0).U32(0).U8(shown);
+			for (int i = 0; i < shown; i++)
+			{
+				GameRoom room = matched[start + i];
+				string owner = room.Seats[0].Name ?? "";
+				w.U32((uint)room.Id).String(room.Title ?? "").Bool(string.IsNullOrEmpty(room.Password)).String(owner);
+				w.U8(room.Seats.Count).U8(room.Max).Bool(room.Team).Bool(room.Tread).Bool(room.Item).U16(room.Map).U32(0);
+				w.Bool(false).Bool(false).Bool(false).Bool(false).U8(0).U8(0).U8(0).U32(0);
+			}
+			TlLog.Info("room list kind " + kind + " battle " + battle + " tread " + tread + " item " + item + " page " + page + " -> " + shown + "/" + matched.Count);
+			return w.Payload();
+		}
+
+		private static void MarkRoom(Session session, bool park)
+		{
+			if (session.AccountId == null)
+			{
+				return;
+			}
+			int userNum = session.AccountId.Value;
+			lock (SendLock)
+			{
+				if (park)
+				{
+					InPark.Add(userNum);
+					InRoom.Remove(userNum);
+				}
+				else
+				{
+					InRoom.Add(userNum);
+					InPark.Remove(userNum);
+				}
+			}
+		}
+
+		private static void ClearRoom(Session session)
+		{
+			if (session.AccountId == null)
+			{
+				return;
+			}
+			lock (SendLock)
+			{
+				InRoom.Remove(session.AccountId.Value);
+				InPark.Remove(session.AccountId.Value);
+			}
+		}
+
+		public static void BroadcastNotice(string text)
+		{
+			if (string.IsNullOrEmpty(text))
+			{
+				return;
+			}
+			byte[] payload = new TlWriter((int)TlAgentPacket.NOTICE_MSG).String(text).Payload();
+			Live[] copy;
+			lock (SendLock)
+			{
+				copy = Lives.ToArray();
+			}
+			int sent = 0;
+			foreach (Live live in copy)
+			{
+				try
+				{
+					Send(live.Stream, live.Link, payload);
+					sent++;
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("notice failed: " + ex.Message);
+				}
+			}
+			TlLog.Info("notice to " + sent + " client(s): " + text);
+		}
+
+		private static void Send(NetworkStream stream, TlLink link, byte[] payload)
+		{
+			lock (SendLock)
+			{
+				byte[] frame = link.Wrap(payload);
+				stream.Write(frame, 0, frame.Length);
+			}
+			// friendopt.ini: sendlog=1 -> one line per outbound packet.
+			// The park-clown crash happens with NO further request in the log,
+			// so the only way to see what killed the client is to record what
+			// we wrote last. Cached for a second so the ini can be flipped
+			// without restarting the server.
+			if (SendTraceOn())
+			{
+				TlLog.Info("SEND len=" + payload.Length + " hex=" + HexOf(payload, 0, 64));
+			}
+		}
+
+		private static bool sendTraceCache;
+		private static DateTime sendTraceAt = DateTime.MinValue;
+
+		private static bool SendTraceOn()
+		{
+			DateTime now = DateTime.UtcNow;
+			if ((now - sendTraceAt).TotalSeconds >= 1.0)
+			{
+				sendTraceAt = now;
+				sendTraceCache = FriendOpt("sendlog", "0") == "1";
+			}
+			return sendTraceCache;
+		}
+
+		private static void Handle(NetworkStream stream, TlLink link, TlDb db, Session session, string remote, int op, TlReader reader)
+		{
+			if (op == (int)TlAgentPacket.KEEPALIVE || op == (int)TlAgentPacket.SEED_OFF_REQ)
+			{
+				if (op == (int)TlAgentPacket.SEED_OFF_REQ)
+				{
+					session.SeedConsumed = true;
+				}
+				return;
+			}
+			if (op == (int)TlAgentPacket.CLIENT_HASH_CHECK_REQ)
+			{
+				int constA = reader.U8();
+				int b0 = reader.U8();
+				int constB = b0 == 0xFF ? reader.U16() : b0;
+				string version = reader.String();
+				TlLog.Info("hash " + version + " constants " + constA + "/" + constB);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.CLIENT_HASH_CHECK_ACK).U8(1).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.LOGIN_REQ)
+			{
+				// snda copies the Password and DynamicPassword boxes into strings 2 and 3.
+				string a = reader.String();
+				string password = reader.String();
+				string dynamicPassword = reader.String();
+				bool rejected;
+				int accountId = db.Login(a, password, out rejected);
+				if (rejected)
+				{
+					TlLog.Info("login " + a + " rejected");
+					Send(stream, link, new TlWriter((int)TlAgentPacket.LOGIN_ACK).U32(1).U32(0).Payload());
+					return;
+				}
+				string shown = a;
+				List<TlCharacter> mine = db.ListCharacters(accountId);
+				if (mine.Count > 0 && !string.IsNullOrEmpty(mine[0].Nickname))
+				{
+					shown = mine[0].Nickname;
+				}
+				MarkOnline(session, stream, accountId, shown);
+				TlLog.Info("login " + a + " auth=" + accountId + " dynamic=" + dynamicPassword.Length);
+				TlWriter ack = new TlWriter((int)TlAgentPacket.LOGIN_ACK);
+				ack.U32(0).U32(2).String("AuthNum").String(accountId.ToString()).String("UserID").String(a);
+				Send(stream, link, ack.Payload());
+				SendServerTime(stream, link, session, db, true);
+				link.EnableObfuscation(Seed);
+				session.SeedConsumed = true;
+				Send(stream, link, ServerSettings(db));
+				Send(stream, link, new TlWriter((int)TlAgentPacket.NOTIFY_MY_UDP_ACK).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.CHARACTER_LIST_REQ)
+			{
+				ulong auth = reader.U64();
+				string user = reader.String();
+				List<TlCharacter> chars = db.ListCharacters((int)auth);
+				TlLog.Info("character list auth=" + auth + " user=" + user + " count=" + chars.Count);
+				TlWriter w = new TlWriter((int)TlAgentPacket.CHARACTER_LIST_ACK).U16(0).U32(chars.Count);
+				foreach (TlCharacter ch in chars)
+				{
+					w.U32(ch.CreatorSetNum).String(ch.Nickname).Bytes(Appearance(ch));
+				}
+				Send(stream, link, w.Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.CREATE_CHARACTER_REQ)
+			{
+				ulong auth = reader.U64();
+				reader.String();
+				string nickname = reader.String();
+				int setNum = (int)reader.U32();
+				TlLog.Info("create " + nickname + " set=" + setNum);
+				if (!db.KnowsSet(setNum))
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.CREATE_NEW_CHARACTER_FAILED).U16(4).Payload());
+					return;
+				}
+				int modelId;
+				List<TlItem> grant = db.ResolveGrant(setNum, out modelId);
+				if (grant == null)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.CREATE_NEW_CHARACTER_FAILED).U16(5).Payload());
+					return;
+				}
+				TlCharacter created = db.CreateCharacter((int)auth, nickname, modelId, setNum, grant);
+				if (created == null)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.CREATE_NEW_CHARACTER_FAILED).U16(1).Payload());
+					return;
+				}
+				session.CharacterSetNum = setNum;
+				Send(stream, link, new TlWriter((int)TlAgentPacket.CREATE_CHARACTER_OK).Bytes(Appearance(created)).U32(setNum).String(nickname).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.ENTER_WORLD_REQ)
+			{
+				reader.U8();
+				int b0 = reader.U8();
+				if (b0 == 0xFF)
+				{
+					reader.U16();
+				}
+				reader.String();
+				string user = reader.String();
+				ulong auth = reader.U64();
+				int setNum = (int)reader.U32();
+				session.AccountId = (int)auth;
+				session.CharacterSetNum = setNum;
+				TlCharacter me = Current(db, session);
+				string name = me != null && !string.IsNullOrEmpty(me.Nickname) ? me.Nickname : user;
+				MarkOnline(session, stream, (int)auth, name);
+				TlLog.Info("enter world user=" + name + " set=" + setNum);
+				SendServerTime(stream, link, session, db, false);
+				int farmId = session.AccountId ?? 1;
+				// silent = true on purpose. This push exists so the client has a
+				// valid myFarm before the player ever touches a farm (the park
+				// clown's "my farm" row checks the LOCAL copy at click time and
+				// never asks the server). Sending it with flag 0 fires the
+				// "my farm changed" notify, and because myFarm was empty until
+				// now the client reports that as a brand new farm: the
+				// MSG_CREATE_FARM_OK popup ("ファームを作成するのに成功しました")
+				// that appeared immediately after every login.
+				Send(stream, link, FarmInfo(farmId, name, true));
+				Send(stream, link, ActiveFuncItems(db, session));
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_NICKNAME_REQ)
+			{
+				TlCharacter me = Current(db, session);
+				if (me != null)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.ENTER_NEW_NICKNAME_ACK).U32(0).String(me.Nickname).Payload());
+				}
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_EXP_REQ)
+			{
+				TlCharacter me = Current(db, session);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_EXP_ACK).U32(0).U32(me != null ? me.Experience : 0).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.CLOCK_POLL)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_44).U64((ulong)DateTime.UtcNow.ToFileTimeUtc()).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_AVATAR_REQ)
+			{
+				// The select screen closes the client unless this model matches the portrait they clicked.
+				TlCharacter me = Current(db, session, false);
+				byte[] look = me != null ? Appearance(me) : new byte[34];
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_AVATAR_ACK).U32(0).Bytes(look).Payload());
+				TlLog.Info("avatar model " + (me != null ? me.ModelId : 0));
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_ITEM_LIST_REQ)
+			{
+				int avatar = reader.Remaining >= 2 ? reader.U16() : 0;
+				int category = reader.Remaining >= 4 ? reader.I32() : -1;
+				TlCharacter me = Current(db, session);
+				List<TlItem> items = new List<TlItem>();
+				if (me != null)
+				{
+					foreach (TlItem it in me.Items)
+					{
+						bool inBucket = it.FdCharacter == avatar || it.FdCharacter == 0;
+						bool categoryOk = category < 0 || category == 8888 || it.FdPosition == category;
+						if (inBucket && categoryOk)
+						{
+							items.Add(it);
+						}
+					}
+				}
+				Send(stream, link, ItemList(session, avatar, items));
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_USER_PROFILE_REQ)
+			{
+				// Case 34 is complete at six bytes when every presence flag is 0.
+				// A master=1 nickname probe left RemainSize=19 on a 49-byte frame.
+				TlWriter w = new TlWriter((int)TlAgentPacket.GET_USER_PROFILE_OK);
+				w.U8(0).U8(0).U8(0).U8(0).U8(0).U8(0);
+				Send(stream, link, w.Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_115)
+			{
+				int kind = reader.Remaining > 0 ? reader.U8() : 0;
+				int battle = reader.Remaining > 0 ? reader.U8() : 2;
+				int tread = reader.Remaining > 0 ? reader.U8() : 2;
+				int item = reader.Remaining > 0 ? reader.U8() : 2;
+				int grade = reader.Remaining > 0 ? reader.U8() : 255;
+				int page = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				int perPage = reader.Remaining > 0 ? reader.U8() : 9;
+				Send(stream, link, RoomBrowser(kind, battle, tread, item, page, perPage));
+				TlLog.Info("room list grade " + grade);
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_119)
+			{
+				Send(stream, link, EnterRoomFail(MakeRoomFailAlready, false));
+				return;
+			}
+			if (op == (int)TlAgentPacket.JOIN_ROOM_REQ)
+			{
+				int roomId = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				string password = "";
+				if (reader.Remaining >= 4)
+				{
+					try
+					{
+						password = reader.String();
+					}
+					catch (EndOfStreamException)
+					{
+						password = "";
+					}
+				}
+				if (session.AccountId == null || session.AccountId.Value <= 0)
+				{
+					Send(stream, link, EnterRoomFail(EnterRoomMissing, false));
+					TlLog.Info("join room " + roomId + " -> no account");
+					return;
+				}
+				JoinResult joined = JoinRoom(session, Current(db, session), roomId, password);
+				if (joined.Fail != null)
+				{
+					Send(stream, link, joined.Fail);
+					TlLog.Info("join room " + roomId + " -> refused");
+					return;
+				}
+				MarkRoom(session, false);
+				foreach (byte[] packet in joined.Self)
+				{
+					Send(stream, link, packet);
+				}
+				SendRoomNotes(joined.Others);
+				TlLog.Info("join room " + roomId + " index " + session.GameIndex + " users " + joined.Self.Count);
+				return;
+			}
+			if (op == (int)TlAgentPacket.MYROOM_ENVELOPE_REQ)
+			{
+				HandleMyRoom(stream, link, db, session, remote, reader);
+				return;
+			}
+			if (op == (int)TlAgentPacket.CHAOS_CHANNEL_GET_WAR_INFO_REQ)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.CHAOS_CHANNEL_GET_WAR_INFO_OK).U32(0).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_199)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_200).U16(0).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_REQ)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_OK).U32(0).Payload());
+				return;
+			}
+			for (int i = 0; i < EmptyU32Lists.Length; i += 2)
+			{
+				if (op == EmptyU32Lists[i])
+				{
+					Send(stream, link, new TlWriter(EmptyU32Lists[i + 1]).U32(0).Payload());
+					return;
+				}
+			}
+			if (op == (int)TlAgentPacket.GET_ACTIVE_FUNC_ITEM_REQ)
+			{
+				Send(stream, link, ActiveFuncItems(db, session));
+				return;
+			}
+			for (int i = 0; i < ResultThenEmpty.Length; i += 2)
+			{
+				if (op == ResultThenEmpty[i])
+				{
+					Send(stream, link, new TlWriter(ResultThenEmpty[i + 1]).U32(0).U32(0).Payload());
+					return;
+				}
+			}
+			if (op == (int)TlAgentPacket.FARM_ENVELOPE_REQ)
+			{
+				HandleFarm(stream, link, db, session, remote, reader);
+				return;
+			}
+			if (op == (int)TlAgentPacket.COMMUNITY_ENVELOPE)
+			{
+				HandleCommunity(stream, link, db, session, remote, reader);
+				return;
+			}
+			if (op == (int)TlAgentPacket.SEND_SYSTEM_INFO)
+			{
+				List<string> fields = new List<string>();
+				while (fields.Count < 9 && reader.Remaining >= 4)
+				{
+					fields.Add(reader.String());
+				}
+				TlLog.Info("system info " + string.Join(" | ", fields.ToArray()));
+				return;
+			}
+			if (op == (int)TlAgentPacket.COURT_RESULT_REQ)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.COURT_RESULT).Bool(false).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.QUIZ_MODE_GET_CATEGORY_REQ)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.QUIZ_MODE_GET_CATEGORY).U8(1).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_MY_TICKET_INFO_REQ)
+			{
+				// "Give every player a farm ticket, and make it never expire."
+				// This used to answer 0 / 0, which is "no ticket", so any UI that
+				// gates on it fell through to the buy-ticket branch and loaded
+				// gui\farm\FarmTicketBuy.gui - a file this build does not ship.
+				// Answering a large count plus a far deadline keeps the ticket
+				// permanent without touching the item table.
+				// friendopt.ini:  farmticket=<count>  (default 999, 0 = old behaviour)
+				int tickets;
+				if (!int.TryParse(FriendOpt("farmticket", "999"), out tickets))
+				{
+					tickets = 999;
+				}
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_MY_TICKET_INFO_ACK)
+					.U32(0).U32((uint)Math.Max(0, tickets)).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.IS_EXIST_CONFIRMATION_PASSWORD_REQ)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.IS_EXIST_CONFIRMATION_PASSWORD_OK).Bool(false).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.FAMILY_GET_FAMILY_INFO_REQ)
+			{
+				string nick = reader.Remaining >= 4 ? reader.String() : "";
+				TlLog.Info("family info " + nick + " -> none");
+				Send(stream, link, new TlWriter((int)TlAgentPacket.FAMILY_GET_FAMILY_INFO_FAILED).U16(0).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.SHOP_REQUEST_CHECK_CASH_REQ)
+			{
+				int cash = session.AccountId != null ? db.GetCash(session.AccountId.Value) : 0;
+				Send(stream, link, new TlWriter((int)TlAgentPacket.SHOP_REQUEST_CHECK_CASH_ACK).U32(0).U32(cash).U32(0).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.START_NEW_QUEST_REQ)
+			{
+				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				TlLog.Info("start quest " + quest);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32(quest).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.INDIVIDUAL_RECORD_GET_REQ)
+			{
+				int recordType = reader.Remaining > 0 ? reader.U8() : -1;
+				if (recordType == 1)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.INDIVIDUAL_RECORD_GET_ACK).U8(recordType).U32(0).Payload());
+				}
+				else
+				{
+					TlLog.Info("individual records type " + recordType + " has no traced reply");
+				}
+				return;
+			}
+			if (op == (int)TlAgentPacket.CHALLENGE_UPDATE_GROUP_REQ || op == (int)TlAgentPacket.CHALLENGE_UPDATE_MISSION_REQ)
+			{
+				int count = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				TlLog.Info(Name(op) + " updates " + count);
+				return;
+			}
+			if (op == (int)TlAgentPacket.ROOM_ENVELOPE)
+			{
+				HandleRoom(stream, link, db, session, remote, reader);
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_291)
+			{
+				TlCharacter payer = Current(db, session);
+				int money = payer != null ? payer.Money : 0;
+				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_291).U32(money).Payload());
+				TlLog.Info("money notify " + money);
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_74)
+			{
+				int flag = reader.Remaining > 0 ? reader.U8() : 0;
+				TlLog.Info("character flag " + flag);
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_39 || op == (int)TlAgentPacket.ITEM_CACHE_INVALIDATE)
+			{
+				TlLog.Info(Name(op) + " notify bytes=" + reader.Remaining);
+				return;
+			}
+			if (op == (int)TlAgentPacket.CHANNEL_LIST_REQ)
+			{
+				int gameKind = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				TlWriter w = new TlWriter((int)TlAgentPacket.CHANNEL_LIST_ACK).U32(gameKind).U32(3);
+				for (int n = 1; n <= 3; n++)
+				{
+					w.U32(0).U32(0).U32(n).U32(0).U32(0).U32(0);
+				}
+				Send(stream, link, w.Payload());
+				TlLog.Info("channel list kind " + gameKind + " -> 1,2,3");
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_376)
+			{
+				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				TlLog.Info("quest condition " + quest);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_377).U32(quest).Payload());
+				return;
+			}
+			if (op == 278)
+			{
+				// count, then one 24-byte record per item. Dword 0 is the item the client looks up.
+				int count = reader.Remaining >= 4 ? (int)reader.U32() : -1;
+				if (count < 1 || count > 8 || reader.Remaining < count * 24)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.SHOP_BUY_PRODUCTS_TOGETHER_ACK).U32(1).Payload());
+					TlLog.Info("shop buy rejected count=" + count + " bytes=" + reader.Remaining);
+					return;
+				}
+				byte[][] rows = new byte[count][];
+				int userNum = session.AccountId ?? 0;
+				int money = 0;
+				int cash = 0;
+				bool paid = true;
+				for (int i = 0; i < count; i++)
+				{
+					rows[i] = reader.Bytes(24);
+					int ticket = BitConverter.ToInt32(rows[i], 0);
+					int granted;
+					int days;
+					if (userNum <= 0 || ticket <= 0 || !db.TryBuy(userNum, ticket, out money, out cash, out granted, out days))
+					{
+						paid = false;
+						TlLog.Info("shop buy item " + ticket + " refused");
+						break;
+					}
+					byte[] id = BitConverter.GetBytes(granted);
+					Buffer.BlockCopy(id, 0, rows[i], 0, 4);
+					TlCatalogueItem wear = db.FindItem(granted);
+					TlLog.Info("shop buy item " + ticket + " -> " + granted + " days=" + days + " tr=" + money + " cash=" + cash);
+					if (days > 0)
+					{
+						Send(stream, link, ItemRecord(261, wear, granted, ItemDeadline(session, days), false));
+					}
+				}
+				if (!paid)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.SHOP_BUY_PRODUCTS_TOGETHER_ACK).U32(1).Payload());
+					return;
+				}
+				TlWriter w = new TlWriter((int)TlAgentPacket.SHOP_BUY_PRODUCTS_TOGETHER_ACK);
+				w.U32(0).U32(count);
+				for (int i = 0; i < count; i++)
+				{
+					w.Bytes(rows[i]);
+				}
+				w.U32(0).U8(0).U32(0);
+				Send(stream, link, w.Payload());
+				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_291).U32(money).Payload());
+				Send(stream, link, new TlWriter((int)TlAgentPacket.SHOP_REQUEST_CHECK_CASH_ACK).U32(0).U32(cash).U32(0).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.SET_ON_OFF_ITEM_REQ)
+			{
+				int item = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				bool on = reader.Remaining > 0 && reader.U8() != 0;
+				if (session.AccountId != null && item > 0)
+				{
+					db.SetItemWorn(session.AccountId.Value, item, on);
+					Send(stream, link, ActiveFuncItems(db, session));
+					SendUserItemAttrs(stream, link, db, session.AccountId.Value);
+				}
+				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_41).U32(0).U32(item).U32(1).U32(0).Bool(on).Payload());
+				TlLog.Info("wear item " + item + " on=" + (on ? 1 : 0));
+				return;
+			}
+			if (op == 187)
+			{
+				int map = reader.Remaining >= 2 ? reader.U16() : 0;
+				int price;
+				int life;
+				if (!db.TryMiniGameOffer(map, out price, out life))
+				{
+					TlLog.Info("minigame map " + map + " missing in tblminigameinfo");
+					return;
+				}
+				// a6 is the TR price, a8 is the life the hit counter starts from. a3 stays 0 so the check uses TR.
+				Send(stream, link, new TlWriter((int)TlAgentPacket.MINIGAME_GET_MAP_INFO_ACK)
+					.U32(0).U16(map).Bool(false).U16(0).U16(0)
+					.U32(price).U32(0).U32(life).U32(0).U32(0).U32(0).U32(0).Payload());
+				TlLog.Info("minigame map " + map + " price " + price + " life " + life);
+				return;
+			}
+			if (op == 195)
+			{
+				int id = reader.Remaining >= 2 ? reader.U16() : 0;
+				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_196).U32(0).U32(0).Payload());
+				TlLog.Info("minigame info " + id);
+				return;
+			}
+			if (op == 189)
+			{
+				int id = reader.Remaining >= 2 ? reader.U16() : 0;
+				bool flag = reader.Remaining > 0 && reader.U8() != 0;
+				int price;
+				int life;
+				if (!db.TryMiniGameOffer(id, out price, out life))
+				{
+					Send(stream, link, new TlWriter(190).U32(1).Payload());
+					TlLog.Info("minigame start " + id + " missing in tblminigameinfo");
+					return;
+				}
+				int money;
+				if (session.AccountId == null || !db.TrySpendTr(session.AccountId.Value, price, out money))
+				{
+					Send(stream, link, new TlWriter(190).U32(1).Payload());
+					TlLog.Info("minigame start " + id + " refused, need " + price + " TR");
+					return;
+				}
+				// Result 0 is the start path: u16, u32, u32, u16. State 7 is already set when the client sends this.
+				Send(stream, link, new TlWriter(190).U32(0).U16(id).U32(0).U32(0).U16(0).Payload());
+				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_291).U32(money).Payload());
+				session.MiniMap = id;
+				TlLog.Info("minigame start " + id + " flag=" + (flag ? 1 : 0) + " price=" + price + " life=" + life + " tr=" + money);
+				return;
+			}
+			if (op == 191)
+			{
+				TlLog.Info("minigame life tick");
+				return;
+			}
+			if (op == 192)
+			{
+				int tier = reader.Remaining > 0 ? reader.U8() : 0;
+				TlLog.Info("minigame score tier " + tier);
+				return;
+			}
+			if (op == 193)
+			{
+				// Game over: elapsed ms, then the score at the life object. Result 0 plus three u32s opens the score screen.
+				int elapsed = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				int score = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				int map = session.MiniMap;
+				int best;
+				session.MiniScores.TryGetValue(map, out best);
+				if (score > best)
+				{
+					session.MiniScores[map] = score;
+					best = score;
+				}
+				Send(stream, link, new TlWriter((int)TlAgentPacket.MINI_GAME_OVER_FAILED).U32(0).U32(best).U32(0).U32(score).Payload());
+				TlLog.Info("minigame over map " + map + " score " + score + " best " + best + " ms " + elapsed);
+				return;
+			}
+			if (op == (int)TlAgentPacket.MINIGAME_GET_RANK_REQ)
+			{
+				int board = reader.Remaining > 0 ? reader.U8() : 0;
+				int id = reader.Remaining >= 2 ? reader.U16() : 0;
+				TlCharacter me = Current(db, session);
+				string name = me != null ? me.Nickname : "";
+				int best;
+				session.MiniScores.TryGetValue(id, out best);
+				TlWriter rank = new TlWriter((int)TlAgentPacket.MINIGAME_GET_RANK_ACK).U32(0).U16(id).U32(0);
+				if (name.Length > 0)
+				{
+					rank.U32(1).String(name).U32(best);
+				}
+				else
+				{
+					rank.U32(0);
+				}
+				rank.U32(0).U32(0);
+				Send(stream, link, rank.Payload());
+				TlLog.Info("minigame rank " + id + " board " + board + " score " + best);
+				return;
+			}
+			if (op == 260)
+			{
+				int item = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				TlCatalogueItem desc = db.FindItem(item);
+				int shown = desc != null && desc.GrantItemNum > 0 ? desc.GrantItemNum : item;
+				TlCatalogueItem wear = db.FindItem(shown) ?? desc;
+				int days = desc != null && desc.LeaseDays > 0 ? desc.LeaseDays : StarterLeaseDays;
+				Send(stream, link, ItemRecord(261, wear, shown, ItemDeadline(session, days), false));
+				TlLog.Info("item record " + item + " -> " + shown);
+				return;
+			}
+			if (op == 465)
+			{
+				int machine = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				session.CapsuleMachine = machine;
+				Send(stream, link, CapsuleStock(db, machine));
+				TlLog.Info("capsule machine " + machine + " prizes=" + db.CapsulePrizes(machine).Count);
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_292)
+			{
+				int kind = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				string machineText = reader.Remaining >= 4 ? reader.String() : "";
+				string slotText = reader.Remaining >= 4 ? reader.String() : "";
+				if (reader.Remaining >= 4)
+				{
+					reader.String();
+				}
+				if (kind == 3 && reader.Remaining >= 4)
+				{
+					reader.String();
+				}
+				if (kind == 3)
+				{
+					int requested;
+					int.TryParse(slotText, out requested);
+					int userNum = session.AccountId ?? 0;
+					TlMixResult mix = db.MixAlchemist(userNum, requested);
+					if (!mix.Ok)
+					{
+						Send(stream, link, new TlWriter(314).U32(79).U8(mix.Reason).Payload());
+						TlLog.Info("alchemist mix " + requested + " fail " + mix.Reason);
+						return;
+					}
+					TlWriter mixed = new TlWriter(314).U32(0).U32(mix.ItemNum).U32(mix.Attrs.Count);
+					foreach (KeyValuePair<int, int> row in mix.Attrs)
+					{
+						mixed.U16(row.Key).U32(row.Value);
+					}
+					Send(stream, link, mixed.Payload());
+					TlLog.Info("alchemist mix " + requested + " -> " + mix.ItemNum + " attrs " + mix.Attrs.Count);
+					return;
+				}
+				int machine;
+				int.TryParse(machineText, out machine);
+				List<TlCapsulePrize> prizes = db.CapsulePrizes(machine);
+				int slot;
+				int.TryParse(slotText, out slot);
+				TlCapsulePrize prize = null;
+				foreach (TlCapsulePrize row in prizes)
+				{
+					if (row.Index == slot)
+					{
+						prize = row;
+						break;
+					}
+				}
+				if (prize == null && prizes.Count > 0)
+				{
+					prize = prizes[0];
+				}
+				int listed = prize != null ? prize.ItemNum : 0;
+				TlCatalogueItem ticket = db.FindItem(listed);
+				int days = ticket != null && ticket.LeaseDays > 0 ? ticket.LeaseDays : StarterLeaseDays;
+				int stored = listed;
+				if (session.AccountId != null && listed > 0)
+				{
+					stored = db.Grant(session.AccountId.Value, listed);
+				}
+				TlCatalogueItem wear = db.FindItem(stored);
+				session.CapsuleItem = listed;
+				session.CapsuleMachine = machine;
+				if (listed > 0)
+				{
+					db.TakeCapsule(machine, listed);
+				}
+				TlCharacter wearer = Current(db, session);
+				int closet = wear != null && wear.FdCharacter != 0 ? wear.FdCharacter : (wearer != null ? wearer.ModelId : 0);
+				// 468's second dword is the item. 471 closes the machine, so it has to wait until the pop animation finishes.
+				Send(stream, link, new TlWriter(468).U32(0).U32(listed).Payload());
+				if (machine > 0)
+				{
+					Send(stream, link, CapsuleStock(db, machine));
+				}
+				if (stored > 0)
+				{
+					Send(stream, link, ItemRecord(261, wear, stored, ItemDeadline(session, days), false, closet));
+				}
+				TlLog.Info("capsule pull machine " + machineText + " item " + listed + " stored " + stored);
+				return;
+			}
+			if (op == 470)
+			{
+				string who = reader.Remaining >= 4 ? reader.String() : "";
+				string memo = reader.Remaining >= 4 ? reader.String() : "";
+				int item = session.CapsuleItem;
+				if (item > 0)
+				{
+					Send(stream, link, new TlWriter(471).Bool(false).U32(item).Payload());
+					if (session.CapsuleMachine > 0)
+					{
+						Send(stream, link, CapsuleStock(db, session.CapsuleMachine));
+					}
+					TlCatalogueItem wear = db.FindItem(item);
+					TlCharacter wearer = Current(db, session);
+					int closet = wear != null && wear.FdCharacter != 0 ? wear.FdCharacter : (wearer != null ? wearer.ModelId : 0);
+					int days = wear != null && wear.LeaseDays > 0 ? wear.LeaseDays : StarterLeaseDays;
+					Send(stream, link, ItemRecord(261, wear, item, ItemDeadline(session, days), false, closet));
+				}
+				TlLog.Info("capsule receive " + who + " item " + item + " memo " + memo.Length);
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_QUEST_INFO_EX_REQ)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_QUEST_INFO_EX_OK).U32(0).Payload());
+				TlLog.Info("quest info -> none");
+				return;
+			}
+			if (op == (int)TlAgentPacket.ANNIVERSARY_OBJECT_VALUE_REQ)
+			{
+				int objectNum = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				Send(stream, link, new TlWriter((int)TlAgentPacket.ANNIVERSARY_OBJECT_VALUE_OK).U32(0).U32(0).Payload());
+				TlLog.Info("anniversary object " + objectNum + " -> none");
+				return;
+			}
+			if (op == (int)TlAgentPacket.MAKE_ROOM_REQ)
+			{
+				int gameKind;
+				int maxUsers;
+				string title;
+				string password;
+				bool team;
+				bool tread;
+				bool item;
+				uint marker;
+				uint special;
+				try
+				{
+					gameKind = reader.U8();
+					maxUsers = reader.U8();
+					title = reader.String();
+					password = reader.String();
+					team = reader.U8() != 0;
+					tread = reader.U8() != 0;
+					item = reader.U8() != 0;
+					marker = reader.U32();
+					special = reader.U32();
+				}
+				catch (EndOfStreamException)
+				{
+					TlLog.Info("make room truncated");
+					Send(stream, link, new TlWriter((int)TlAgentPacket.MAKE_ROOM_FAIL).U32(MakeRoomFailOther).Payload());
+					return;
+				}
+				TlLog.Info("make room kind " + gameKind + " max " + maxUsers + " title " + title.Length + " password " + password.Length + " team " + (team ? 1 : 0) + " tread " + (tread ? 1 : 0) + " item " + (item ? 1 : 0) + " marker " + marker.ToString("X8") + " special " + special);
+				if (reader.Remaining != 0 || session.AccountId == null || session.AccountId.Value <= 0 || maxUsers == 0 || marker != 0xFFFFFFFFu || special != 0 || gameKind < 0 || gameKind >= GameKindFarm)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.MAKE_ROOM_FAIL).U32(MakeRoomFailOther).Payload());
+					TlLog.Info("make room rejected");
+					return;
+				}
+				if (session.GameIndex != null)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.MAKE_ROOM_FAIL).U32(MakeRoomFailAlready).Payload());
+					TlLog.Info("make room rejected already in room");
+					return;
+				}
+				int roomId = session.AccountId.Value;
+				TlCharacter me = Current(db, session);
+				string name = me != null ? me.Nickname : "";
+				byte[] card = NewRoomUser(roomId, name, me, 0, session.UdpBlock);
+				GameRoom created = new GameRoom
+				{
+					Id = roomId,
+					Kind = gameKind,
+					Max = maxUsers,
+					Title = title,
+					Password = password,
+					Team = team,
+					Tread = tread,
+					Item = item,
+					Map = DefaultRaceMap
+				};
+				List<RoomNote> replaced = OpenRoom(roomId, created, card, name);
+				session.GameIndex = 0;
+				session.RoomId = roomId;
+				MarkRoom(session, false);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.ROOM_USER_LIST_CLEAR).Payload());
+				Send(stream, link, new TlWriter((int)TlAgentPacket.ROOM_USER_LIST).U32(0).Payload());
+				Send(stream, link, EnterMadeRoom(gameKind, maxUsers, roomId, DefaultRaceMap, title, team, tread, item, 0));
+				Send(stream, link, card);
+				// Without this the client leaves the master flag clear, so a created room looks like a join.
+				Send(stream, link, new TlWriter((int)TlAgentPacket.SET_MASTER).U8(0).Payload());
+				SendRoomNotes(replaced);
+				TlLog.Info("room " + roomId + " created kind " + gameKind + " map " + DefaultRaceMap);
+				return;
+			}
+			if (op == (int)TlAgentPacket.ENTER_CHANNEL_REQ)
+			{
+				// u32, u32, u32 gameKind, u8. Park is kind 47 and loads map 33.
+				uint field0 = reader.Remaining >= 4 ? reader.U32() : 0;
+				uint field1 = reader.Remaining >= 4 ? reader.U32() : 0;
+				int kind = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				int extra = reader.Remaining > 0 ? reader.U8() : 0;
+				TlCharacter me = Current(db, session);
+				int userNum = session.AccountId ?? 0;
+				if (userNum > 0)
+				{
+					SendRoomNotes(TakeSeat(userNum));
+				}
+				int maxUsers = kind == ParkKind ? ParkMaxPlayers : FarmMaxPlayers;
+				int map = kind == ParkKind ? ParkMap : 0;
+				int sharedId = 900000 + kind;
+				string title = kind == ParkKind ? "Park" : "Channel";
+				JoinResult joined = EnterShared(session, me, sharedId, kind, maxUsers, map, title);
+				if (joined.Fail != null)
+				{
+					Send(stream, link, joined.Fail);
+					TlLog.Info("enter channel kind " + kind + " rejected");
+					return;
+				}
+				MarkRoom(session, kind == ParkKind);
+				foreach (byte[] pkt in joined.Self)
+				{
+					Send(stream, link, pkt);
+				}
+				SendRoomNotes(joined.Others);
+				TlLog.Info("enter channel kind " + kind + " index " + (session.GameIndex ?? 0) + " map " + map + " fields " + field0 + "," + field1 + "," + extra);
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_USER_ITEM_ATTR_REQ)
+			{
+				Send(stream, link, ActiveFuncItems(db, session));
+				SendUserItemAttrs(stream, link, db, session.AccountId ?? 0);
+				return;
+			}
+			if (op == (int)TlAgentPacket.LEAVE_ROOM_REQ)
+			{
+				int flag = reader.Remaining > 0 ? reader.U8() : -1;
+				int index = session.GameIndex ?? 0;
+				int userNum = session.AccountId ?? 0;
+				session.GameIndex = null;
+				session.RoomId = 0;
+				ClearRoom(session);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.WAIT_PLAYER_OUT).U8(index).Payload());
+				if (userNum > 0)
+				{
+					SendRoomNotes(TakeSeat(userNum));
+				}
+				TlLog.Info("leave room flag " + flag + " index " + index);
+				return;
+			}
+			if (op == 157)
+			{
+				int territory = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				// Case 158: u32 count, then a flag. Count 0 and flag 0 skips the event rows.
+				Send(stream, link, new TlWriter((int)TlAgentPacket.CHAOS_CHANNEL_GET_EVENT_INFO_OK).U32(0).Bool(false).Payload());
+				TlLog.Info("chaos event info territory " + territory + " -> none");
+				return;
+			}
+			if (op == (int)TlAgentPacket.COMPLETE_NEW_QUEST_REQ)
+			{
+				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32(quest).Payload());
+				TlLog.Info("complete quest " + quest);
+				return;
+			}
+			if (op == 85)
+			{
+				int code = reader.Remaining > 0 ? reader.U8() : -1;
+				TlLog.Info("exit question " + code);
+				return;
+			}
+			if (op == 282)
+			{
+				int page = reader.Remaining >= 2 ? reader.U16() : 1;
+				int pageSize = reader.Remaining >= 2 ? reader.U16() : 5;
+				List<TlGift> gifts = db.Gifts(session.AccountId ?? 0, page, pageSize);
+				TlWriter box = new TlWriter(283).U32(0).U16(page).U16(pageSize).U16(gifts.Count);
+				foreach (TlGift gift in gifts)
+				{
+					box.U32(gift.Id).String(gift.Sender).U32(db.GiftShownItem(gift.ItemNum)).U64(GiftDate(gift.SentAt)).String(gift.Memo);
+				}
+				Send(stream, link, box.Payload());
+				TlLog.Info("gift box page " + page + " size " + pageSize + " -> " + gifts.Count);
+				return;
+			}
+			if (op == (int)TlAgentPacket.SHOP_ACCEPT_GIFT_REQ)
+			{
+				int giftId = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				TlGift gift = db.FindGift(session.AccountId ?? 0, giftId);
+				if (gift == null)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.SHOP_ACCEPT_GIFT_ACK).U32(1).Payload());
+					TlLog.Info("gift accept " + giftId + " -> missing");
+					return;
+				}
+				int stored = db.Grant(session.AccountId.Value, gift.ItemNum);
+				db.DeleteGift(session.AccountId.Value, gift.Id);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.SHOP_ACCEPT_GIFT_ACK).U32(0).U32((uint)stored).Payload());
+				TlCatalogueItem wear = db.FindItem(stored);
+				TlCharacter wearer = Current(db, session);
+				int closet = wear != null && wear.FdCharacter != 0 ? wear.FdCharacter : (wearer != null ? wearer.ModelId : 0);
+				int days = wear != null && wear.LeaseDays > 0 ? wear.LeaseDays : StarterLeaseDays;
+				Send(stream, link, ItemRecord(261, wear, stored, ItemDeadline(session, days), false, closet));
+				TlLog.Info("gift accept " + gift.Id + " item " + gift.ItemNum + " -> " + stored);
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_323)
+			{
+				int kind = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				Send(stream, link, new TlWriter((int)TlAgentPacket.DIVINATION_CHECK_FREE_FAILED).U32(0).U32(kind).Bool(true).Payload());
+				TlLog.Info("fortune check kind " + kind + " -> free");
+				return;
+			}
+			if (op == 325)
+			{
+				int kind = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				int req = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				if (reader.Remaining >= 4)
+				{
+					reader.String();
+				}
+				int buffKind = kind >= 1 && kind <= 3 ? kind : 1;
+				int item = FortuneItem(buffKind);
+				uint limit = 15u * 60u * 1000u;
+				ulong got = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+				TlWriter result = new TlWriter((int)TlAgentPacket.DIVINATION_RESULT_FAILED);
+				result.U32(0).U32((uint)buffKind).U32(1);
+				result.U32((uint)item).U32(limit).U64(got);
+				result.U32(2);
+				result.U16(61).U32(FloatBits(buffKind));
+				result.U16(78).U32(FloatBits(buffKind));
+				Send(stream, link, result.Payload());
+				TlLog.Info("fortune result kind " + kind + " req " + req + " item " + item);
+				return;
+			}
+			if (op == (int)TlAgentPacket.LICENSE_GET_LICENSE_MISSION_INFO_REQ)
+			{
+				if (reader.Remaining != 4)
+				{
+					TlLog.Info("license mission info truncated");
+					return;
+				}
+				int type = (int)reader.U32();
+				if (!db.HasLicense(type))
+				{
+					TlLog.Info("license mission info unknown type " + type);
+					return;
+				}
+				int marked = SendLicenseClears(stream, link, db, session.AccountId ?? 0, type);
+				TlLog.Info("license mission info type " + type + " -> " + marked);
+				return;
+			}
+			if (op == (int)TlAgentPacket.LICENSE_START_GAME_REQ)
+			{
+				if (reader.Remaining != 8)
+				{
+					TlLog.Info("license start truncated");
+					return;
+				}
+				int type = (int)reader.U32();
+				int mission = (int)reader.U32();
+				int result = db.HasLicenseMission(type, mission) ? 0 : LicenseStartFailed;
+				if (result == 0)
+				{
+					session.LicenseType = type;
+					session.LicenseMission = mission;
+				}
+				Send(stream, link, new TlWriter((int)TlAgentPacket.LICENSE_START_GAME_ACK).U32(result).Payload());
+				TlLog.Info("license start type " + type + " mission " + mission + " -> " + result);
+				return;
+			}
+			if (op == (int)TlAgentPacket.LICENSE_GOAL_IN_NORMAL_END_REQ)
+			{
+				if (reader.Remaining < 4)
+				{
+					TlLog.Info("license goal-in truncated");
+					return;
+				}
+				int count = (int)reader.U32();
+				if (count < 0 || reader.Remaining != count * 8)
+				{
+					TlLog.Info("license goal-in malformed");
+					return;
+				}
+				int point = 0;
+				for (int i = 0; i < count; i++)
+				{
+					int key = (int)reader.U32();
+					int value = (int)reader.U32();
+					if (value > point)
+					{
+						point = value;
+					}
+					TlLog.Info("license goal-in " + key + "=" + value);
+				}
+				int lic = session.LicenseType;
+				int mission = session.LicenseMission;
+				if (lic == 0 || session.AccountId == null || !db.HasLicenseMission(lic, mission))
+				{
+					TlLog.Info("license goal-in with no started mission");
+					return;
+				}
+				db.SaveLicenseClear(session.AccountId.Value, lic, mission, point);
+				// Result 0, then six scalars. The fourth must be 1 or 2 or the client
+				// does not OR the license bit. Reward class 0 adds no money or exp.
+				TlWriter done = new TlWriter((int)TlAgentPacket.LICENSE_GOAL_IN_NORMAL_END_ACK);
+				done.U32(0).U32((uint)lic).U32((uint)mission).U32((uint)point).U32(1).U32(0).U32(0).U32(0);
+				Send(stream, link, done.Payload());
+				SendLicenseClears(stream, link, db, session.AccountId.Value, lic);
+				TlLog.Info("license clear type " + lic + " mission " + mission + " point " + point);
+				return;
+			}
+			if (op == (int)TlAgentPacket.TIMEATTACK_GET_MAP_INFO_REQ)
+			{
+				int map = reader.Remaining >= 2 ? reader.U16() : 0;
+				List<KeyValuePair<string, int>> ranks = db.TimeAttackRanks(map);
+				TlWriter board = new TlWriter((int)TlAgentPacket.TIMEATTACK_GET_MAP_INFO_ACK).U32(0).U16(0).U16(map).U8(ranks.Count);
+				foreach (KeyValuePair<string, int> row in ranks)
+				{
+					board.String(row.Key).U32(row.Value);
+				}
+				Send(stream, link, board.Payload());
+				TlLog.Info("time attack map " + map + " ranks " + ranks.Count);
+				return;
+			}
+			if (op == (int)TlAgentPacket.TIMEATTACK_START_GAME_REQ)
+			{
+				int map = reader.Remaining >= 2 ? reader.U16() : 0;
+				session.TimeAttackMap = map;
+				Send(stream, link, new TlWriter((int)TlAgentPacket.TIMEATTACK_START_GAME_ACK).U32(0).U16(map).Payload());
+				TlLog.Info("time attack start " + map);
+				return;
+			}
+			if (op == (int)TlAgentPacket.UNK_399)
+			{
+				if (reader.Remaining != 4)
+				{
+					TlLog.Info("time attack finish truncated");
+					return;
+				}
+				int lap = (int)reader.U32();
+				int map = session.TimeAttackMap;
+				TlCharacter me = Current(db, session);
+				string name = me != null ? me.Nickname : "";
+				if (session.AccountId != null && map > 0)
+				{
+					db.SaveTimeAttack(session.AccountId.Value, map, lap, name);
+				}
+				Send(stream, link, new TlWriter(400).Payload());
+				TlLog.Info("time attack finish map " + map + " lap " + lap);
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_USER_INFO_REQ)
+			{
+				string asked = "";
+				if (reader.Remaining >= 4)
+				{
+					try
+					{
+						asked = reader.String();
+					}
+					catch (EndOfStreamException)
+					{
+						asked = "";
+					}
+				}
+				byte[] info = UserInfo(db, session, asked);
+				Send(stream, link, info);
+				TlCharacter dbg = Current(db, session);
+				TlLog.Info("user info '" + asked + "' self=" + (asked.Length == 0 ? 1 : 0)
+					+ " me='" + (dbg != null ? dbg.Nickname : "?") + "'"
+					+ " id=" + (dbg != null ? dbg.Id : 0)
+					+ " resolved=" + (string.IsNullOrEmpty(asked) || (dbg != null
+						&& string.Equals(asked, dbg.Nickname, StringComparison.OrdinalIgnoreCase)) ? "self" : "other")
+					+ " len=" + info.Length + " hex=" + HexOf(info, 0, 120));
+				return;
+			}
+			if (op == (int)TlAgentPacket.NOTIFY_MY_UDP_REQ)
+			{
+				if (reader.Remaining < 48)
+				{
+					TlLog.Info("udp report short bytes=" + reader.Remaining);
+					return;
+				}
+				session.UdpBlock = reader.Bytes(48);
+				TlLog.Info("udp report " + (session.AccountId ?? 0));
+				return;
+			}
+			TlLog.Info("unhandled opcode " + op + " (" + Name(op) + ") bytes=" + reader.Remaining + " hex=" + Hex(reader));
+		}
+
+		private static void HandleFarm(NetworkStream stream, TlLink link, TlDb db, Session session, string remote, TlReader reader)
+		{
+			int b0 = reader.U8();
+			int farmOp = b0 == 0xFF ? reader.U16() : b0;
+			TlLog.Info("FARMREQ(333) op=" + farmOp + " rem=" + reader.Remaining
+				+ " hex=" + reader.PeekHex(64));
+			TlCharacter me = Current(db, session);
+			string name = me != null ? me.Nickname : "";
+			int farmId = session.AccountId ?? 0;
+			if (farmOp == (int)TlFarmPacket.FARM_JOIN_ROOM_REQ)
+			{
+				uint unique = reader.U32();
+				// The client sends a second word after the farm number. It is 0 for a
+				// public farm; whatever the locked-farm dialog puts there lands here,
+				// so log it before deciding how to verify it.
+				uint joinExtra = reader.Remaining >= 4 ? reader.U32() : 0u;
+				int wantFarm = unique > 0 ? (int)unique : farmId;
+				if (wantFarm <= 0)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.ENTER_ROOM_ACK).U32(63).U8(1).Payload());
+					return;
+				}
+				// unique == 0 means "my own farm"; anything else is a visit, so resolve
+				// the owner row and use their nickname as the farm title.
+				TlCharacter owner = wantFarm == farmId ? me : (db != null ? db.FindByUserNum(wantFarm) : null);
+				if (owner == null)
+				{
+					TlLog.Info("farm join unknown farm " + wantFarm);
+					Send(stream, link, new TlWriter((int)TlAgentPacket.ENTER_ROOM_ACK).U32(63).U8(1).Payload());
+					return;
+				}
+				TlLog.Info("farm join req farm=" + wantFarm + " extra=" + joinExtra + " public=" + (FarmPublicOf(wantFarm) ? 1 : 0) + " self=" + (wantFarm == farmId ? 1 : 0));
+				string ownerNick = string.IsNullOrEmpty(owner.Nickname) ? name : owner.Nickname;
+				// The room title becomes the farm name shown in the farm HUD header.
+				// Using the raw nickname made a renamed farm look like it had reverted
+				// every time the player left and re-entered.
+				string farmTitle = FarmNameOf(owner.Id, ownerNick);
+				if (farmId > 0)
+				{
+					SendRoomNotes(TakeSeat(farmId));
+				}
+				// One room per farm owner. The old form mapped "my own farm" to the
+				// constant 900000+GameKindFarm, so every player's farm collapsed into
+				// the same room id: whoever logged in next landed on top of the
+				// previous player ("多人登录会在农场聚集在一起"), and a visitor of
+				// farm N got 900053+N while the owner sat in 900053, i.e. they were
+				// never in the same room at all. Deriving the id from wantFarm for
+				// both cases puts the owner and every visitor of that farm together
+				// and keeps different farms apart.
+				int farmRoom = 900000 + GameKindFarm + wantFarm;
+				TlLog.Info("farm join title='" + farmTitle + "' owner='" + ownerNick
+					+ "' ownerId=" + owner.Id + " room=" + farmRoom);
+				JoinResult joined = EnterShared(session, me, farmRoom, GameKindFarm, FarmMaxPlayers, 0, farmTitle, wantFarm);
+				if (joined.Fail != null)
+				{
+					Send(stream, link, joined.Fail);
+					TlLog.Info("farm join rejected");
+					return;
+				}
+				foreach (byte[] pkt in joined.Self)
+				{
+					Send(stream, link, pkt);
+				}
+				SendRoomNotes(joined.Others);
+				// Refresh myFarm right after the room ack. The HUD header ("名前 /
+				// 人数") and the lobby farm piece both read the global myFarm block
+				// rather than the farm struct embedded in 127, so without this the
+				// header kept showing whatever was there before the player entered.
+				//
+				// The last argument is "silent": false fires the client's "my farm
+				// changed" notify (vtable +0x5F8), which the window renders as
+				// MSG_CREATE_FARM_OK - 「ファームを作成するのに成功しました。」.
+				// That is the popup that shows up just for walking into a farm.
+				// friendopt.ini:  farmjoinpopup=1 (default, current behaviour)
+				//                 farmjoinpopup=0 (silent, no "farm created" box)
+				bool joinPopup = FriendOpt("farmjoinpopup", "1") != "0";
+				Send(stream, link, FarmInfo(wantFarm, farmTitle, !joinPopup));
+				TlLog.Info("farm join index " + (session.GameIndex ?? 0));
+				return;
+			}
+			if (farmOp == (int)TlFarmPacket.FARM_ROOM_LIST_REQ || farmOp == (int)TlFarmPacket.FARM_ROOM_LIST_POLL)
+			{
+				// 12 = FARM_ROOM_LIST_POLL, 15 = FARM_ROOM_LIST_REQ, both answered by
+				// 16 (the chat farm list). The client polls this every two seconds.
+				//
+				// The reply layout is a 0x90-byte row struct with roughly twenty
+				// fields; the empty form is five zero words, which is what we used to
+				// send. The problem is that an EMPTY list reply wipes the row the
+				// client itself inserted when 725 succeeded (see the 725 wrapper at
+				// 0x59EF40: it pushes the farm into the list UI directly). That is why
+				// a freshly created chat farm never stayed in the list, and why the
+				// "close chat room" button had nothing to close.
+				//
+				// Until the row layout is fully mapped, staying silent is the safe
+				// move: the client keeps its own locally registered row. Flip
+				// ReplyEmptyFarmList to true to restore the old behaviour.
+				//
+				// The poll is ALSO the only reliable moment to refresh myFarm for
+				// the "park clown -> connect to farm -> my farm" path: the client
+				// checks its LOCAL myFarm the instant the player clicks the row
+				// (0x805086: cmp [farm+0x00],0 -> MSG_NO_KEEP_FARM -> buy-ticket
+				// branch -> FarmTicketBuy.gui) and never asks the server at click
+				// time. Without a push here myFarm stays empty in the lobby, so
+				// the click always fell through to the ticket dialog. Sent with
+				// silent=true so it only fills the struct and does not fire the
+				// "my farm changed" notification every two seconds.
+				int selfFarm = ResolveFarmId(0, session);
+				if (selfFarm > 0)
+				{
+					Send(stream, link, FarmInfo(selfFarm, FarmNameOf(selfFarm, name), true));
+				}
+				// friendopt.ini:  farmlist=0 (default, silent) | 1 (send the list)
+				//
+				// The park-clown dialog (gui\lobby\farm_pierofarmdlg.gui) only has
+				// static placeholders - FarmName, TotalVisite "123456789",
+				// NumUsers "20/20" - so with no op 16 it looks fine while holding
+				// no data at all, and MyFarmJoin then works off uninitialised
+				// state. The op 16 reader at 0x94FDED is mapped far enough to
+				// build one row, so this is offered as a switch rather than the
+				// default: a malformed list would be re-sent on every two-second
+				// poll and would break farm entry outright.
+				if (!ReplyEmptyFarmList && FriendOpt("farmlist", "0") != "1")
+				{
+					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " (list left to the client, myFarm refreshed)");
+					return;
+				}
+				if (selfFarm > 0 && FriendOpt("farmlist", "0") == "1")
+				{
+					Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListRow(selfFarm, db, session)));
+					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " -> 1 row sent");
+					return;
+				}
+				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, TlWriter.Bare(24).U32(0).U32(0).U32(0).U32(0).U32(0).Payload()));
+				return;
+			}
+			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_REQ)
+			{
+				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_38, TlWriter.Bare(8).U32(0).Payload()));
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_FAILED, TlWriter.Bare(16).U32(0).U32(farmId).U32(FarmMapType).Payload()));
+				return;
+			}
+			if (farmOp == (int)TlFarmPacket.FARM_GET_MY_FARM_POINT_REQ)
+			{
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_MY_FARM_POINT_FAILED, TlWriter.Bare(12).U32(0).U32(0).Payload()));
+				return;
+			}
+			if (farmOp == (int)TlFarmPacket.GET_FARM_ITEM_MSG_REQ)
+			{
+				Send(stream, link, FarmWrap((int)TlFarmPacket.GET_FARM_ITEM_MSG_OK, TlWriter.Bare(8).U32(0).Payload()));
+				return;
+			}
+			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_REQ)
+			{
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_BEGIN, new byte[0]));
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_ALL, TlWriter.Bare(12).U32(0).U32(0).Payload()));
+				return;
+			}
+			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_ITEM_ATTR_LIST_REQ)
+			{
+				uint echo = reader.Remaining >= 4 ? reader.U32() : (uint)farmId;
+				TlWriter body = TlWriter.Bare(16).U32(0).U32((int)echo).Bool(false).Bool(false).U32(0);
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_ATTR_LIST_FAILED, body.Payload()));
+				return;
+			}
+			if (farmOp == 34)
+			{
+				int id = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				// Case 0x23 reads nothing and clears the map-object buffer.
+				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_35, new byte[0]));
+				TlLog.Info("farm clear map " + id);
+				return;
+			}
+			if (farmOp == 45)
+			{
+				int id = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				// Case 0x2E is two u32s. Result 0 calls the basic-set success handler.
+				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_46, TlWriter.Bare(12).U32(0).U32(0).Payload()));
+				TlLog.Info("farm basic set " + id + " -> ok");
+				return;
+			}
+			if (farmOp == 52)
+			{
+				// FARM_SEARCH_BY_NICK_NAME_REQ (client -> server): String nickname.
+				// Reply FARM_SEARCH_BY_NICK_NAME_OK (53):
+				//   U32 result (0 = found) + U32 uniqueNum + U8 isPublic.
+				// The leading result word is mandatory. Client parse site 0x950ED1
+				// reads 4 bytes and compares them to zero (0x950ED4) BEFORE reading
+				// uniqueNum/isPublic; without it the client takes the unique number
+				// as an error code and silently drops the result, which is exactly
+				// the "press Enter, nothing happens" symptom.
+				string nick = reader.Remaining >= 4 ? reader.String() : "";
+				TlCharacter target = db != null ? db.FindByNickname(nick) : null;
+				bool found = target != null && target.Id > 0;
+				TlWriter body = TlWriter.Bare(16);
+				body.U32(found ? 0 : 1);
+				body.U32(found ? target.Id : 0);
+				body.Bool(found && FarmPublicOf(target.Id));
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_SEARCH_BY_NICK_NAME_OK, body.Payload()));
+				TlLog.Info("farm search nick '" + nick + "' -> " + (found ? target.Id.ToString() : "none"));
+				return;
+			}
+			if (farmOp == 54)
+			{
+				// FARM_SEARCH_BY_USER_NUM_REQ (client -> server): U32 userNum.
+				// Reply FARM_SEARCH_BY_USER_NUM_OK (55): same shape as 53.
+				uint want = reader.Remaining >= 4 ? reader.U32() : 0u;
+				TlCharacter byNum = db != null && want > 0 ? db.FindByUserNum((int)want) : null;
+				bool ok = byNum != null && byNum.Id > 0;
+				TlWriter body2 = TlWriter.Bare(16);
+				body2.U32(ok ? 0 : 1);
+				body2.U32(ok ? byNum.Id : 0);
+				body2.Bool(ok && FarmPublicOf(byNum.Id));
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_SEARCH_BY_USER_NUM_OK, body2.Payload()));
+				TlLog.Info("farm search usernum " + want + " -> " + (ok ? byNum.Id.ToString() : "none"));
+				return;
+			}
+			if (farmOp == 100)
+			{
+				// FARM_USER_CARD_REQ (client -> server): U32 user number.
+				//
+				// This is what fires when the player clicks the farm master name
+				// in the farm HUD header. Log evidence:
+				//   FARMREQ(333) op=100 rem=4 hex=04-00-00-00
+				//   unhandled farm opcode 100
+				// and the client's own farm dispatcher maps 100 to the default
+				// stub (index table 0x953054[97] = 0x44 -> jump table 0x952F40
+				// entry 0x44 = 0x952EB4), so the client never expects to receive
+				// op 100: it is a pure request and the answer is op 101.
+				//
+				// op 101 is parsed at 0x952740:
+				//   0x952750 vtbl+0xC u32   -> result, must be 0 (else 0x9528B9)
+				//   0x952780 0x919560 STR
+				//   0x95278F 0x919560 STR
+				//   0x9527A3 vtbl+0xC u32
+				//   0x9527B5 vtbl+0xC u32
+				//   0x9527C7 vtbl+0xC 0x22  -> 34 byte appearance
+				//   0x9527D4 / 0x9527E3 STR STR
+				//   0x9527F7 vtbl+0xC u32
+				//   0x952809 vtbl+0xC 0x58  -> 88 byte game block
+				// ... which is byte for byte the 111 body, so both share
+				// UserInfoBody and cannot drift apart again.
+				uint wantNum = reader.Remaining >= 4 ? reader.U32() : 0u;
+				TlCharacter who = db != null && wantNum > 0 ? db.FindByUserNum((int)wantNum) : null;
+				if (who == null && db != null && wantNum > 0)
+				{
+					// Visitors send the farm unique number rather than a user num.
+					who = db.FindByUserNum(ResolveFarmId((int)wantNum, session));
+				}
+				if (who == null)
+				{
+					who = Current(db, session);
+				}
+				string whoNick = who != null && !string.IsNullOrEmpty(who.Nickname)
+					? who.Nickname : NicknameOf(db, session.AccountId ?? 0);
+				TlWriter card = TlWriter.Bare(320);
+				card.U32(who != null ? 0 : 1);
+				card.Bytes(UserInfoBody(db, session, whoNick));
+				byte[] cardBytes = card.Payload();
+
+				// The client's own farm enum (TlOpcodes.Generated.cs in the HK
+				// tree) names 101 GET_USER_INFO, and the 101 reader at 0x952740
+				// walks exactly the same wire fields as the 111 reader at
+				// 0x95515C, so the body above is correct for both.
+				//
+				// Yet the farm master window still rendered the wrong card while
+				// the very same body sent as 111 (click a friend -> profile)
+				// rendered correctly. The 101 reader targets a different C++
+				// class: every member lands 4 bytes further in than 111's does
+				// (level +0x74 vs +0x70, look +0x7C vs +0x78, game block +0xA4
+				// vs +0xA0 ...), and it never reads the trailing profile block.
+				// That class is not the one the master window paints from.
+				//
+				// So also answer with a plain 111, which is the packet the
+				// working profile card already uses. friendopt.ini:
+				//   farmcard=both (default) | 101 | 111
+				string cardMode = FriendOpt("farmcard", "both");
+				if (cardMode == "101" || cardMode == "both")
+				{
+					Send(stream, link, FarmWrap(101, cardBytes));
+				}
+				if (cardMode == "111" || cardMode == "both")
+				{
+					Send(stream, link, UserInfo(db, session, whoNick));
+				}
+				TlLog.Info("farm user card req=" + wantNum + " -> '" + whoNick
+					+ "' id=" + (who != null ? who.Id : 0) + " mode=" + cardMode
+					+ " len=" + cardBytes.Length
+					+ " hex=" + HexOf(cardBytes, 0, 120));
+				return;
+			}
+			if (farmOp == 724)
+			{
+				// FARM_CHANGE_TALKING_MODE_REQ: U32 farmId, U8 public, U8 talking, U16 maxUsers, String title.
+				// Reply FARM_CHANGE_TALKING_MODE (725): U32 result(0) + Bool + String name.
+				// Kept here as well because the farm envelope is still a valid carrier;
+				// the live client actually sends it through the room envelope (513),
+				// which HandleRoom now covers.
+				int talkFarm = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : farmId, session);
+				int publicFlag = reader.Remaining >= 1 ? reader.U8() : 1;
+				int talkingFlag = reader.Remaining >= 1 ? reader.U8() : 1;
+				int talkMax = reader.Remaining >= 2 ? reader.U16() : FarmMaxPlayers;
+				string talkTitle = reader.Remaining >= 4 ? reader.String() : name;
+				if (talkMax < 2 || talkMax > FarmMaxPlayers)
+				{
+					talkMax = FarmMaxPlayers;
+				}
+				if (!string.IsNullOrEmpty(talkTitle))
+				{
+					SetFarmNameOf(talkFarm, talkTitle);
+				}
+				SetFarmPublicOf(talkFarm, publicFlag != 0);
+				SetFarmTalkingOf(talkFarm, talkingFlag != 0);
+				SetFarmMaxOf(talkFarm, talkMax);
+				TlWriter ack = TlWriter.Bare(16);
+				ack.U32(0);
+				ack.Bool(talkingFlag != 0);
+				ack.String(talkTitle);
+				Send(stream, link, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE, ack.Payload()));
+				Send(stream, link, FarmInfo(talkFarm, talkTitle));
+				TlLog.Info("farm talking mode farm=" + talkFarm + " public=" + publicFlag + " talking=" + talkingFlag + " max=" + talkMax + " title='" + talkTitle + "'");
+				return;
+			}
+			TlLog.Info("unhandled farm opcode " + farmOp + " bytes=" + reader.Remaining + " hex=" + Hex(reader));
+		}
+
+		private static void HandleMyRoom(NetworkStream stream, TlLink link, TlDb db, Session session, string remote, TlReader reader)
+		{
+			int kind = reader.Remaining > 0 ? reader.U8() : -1;
+			TlCharacter me = Current(db, session);
+			if (kind == (int)TlMyRoomPacket.GET_CHARACTER_LIST_REQ)
+			{
+				// v27: this reply is the last thing the client receives before it
+				// dies on the park-clown -> my farm path:
+				//   17:02:45 lobby  leave room -> myroom kind 0 -> room gear items
+				//                   -> enter channel            (fine)
+				//   17:03:08 farm   myroom kind 0 -> nothing, socket closed
+				// No "leave room" precedes the farm one, so the client rebuilds
+				// its avatar while still inside the lobby channel -- a different
+				// code path from the normal one. The list contents are therefore
+				// the only variable left, and they are selectable:
+				//
+				//   all   = [BaseModelId] + 201..205 item ids   (current default)
+				//   base  = [BaseModelId] only
+				//   model = [ModelId] only   <- the model actually being worn
+				//
+				// BaseModelId is the character SLOT number (1 here) while
+				// ModelId is the real avatar model (202). If the client feeds
+				// this list straight into the model loader, a slot number there
+				// is garbage.
+				string charMode = FriendOpt("charlist", "all");
+				List<int> nums = new List<int>();
+				if (charMode == "model")
+				{
+					if (me != null && me.ModelId > 0)
+					{
+						nums.Add(me.ModelId);
+					}
+				}
+				else
+				{
+					if (me != null && me.BaseModelId > 0)
+					{
+						nums.Add(me.BaseModelId);
+					}
+					if (me != null && charMode != "base")
+					{
+						// The extra entries below are fdCharacter ids of character
+						// ITEMS (201..205), not necessarily usable model ids.
+						List<int> period = new List<int>();
+						foreach (TlItem it in me.Items)
+						{
+							if (it.FdCharacter >= 201 && it.FdCharacter <= 205 && !period.Contains(it.FdCharacter))
+							{
+								period.Add(it.FdCharacter);
+							}
+						}
+						period.Sort();
+						foreach (int id in period)
+						{
+							if (!nums.Contains(id))
+							{
+								nums.Add(id);
+							}
+						}
+					}
+				}
+				TlWriter body = TlWriter.Bare(16).U8(nums.Count);
+				foreach (int n in nums)
+				{
+					body.U16(n);
+				}
+				Send(stream, link, MyRoomAck((int)TlMyRoomPacket.GET_CHARACTER_LIST_ACK, body.Payload()));
+				TlLog.Info("myroom kind 0 mode=" + charMode
+					+ " base=" + (me != null ? me.BaseModelId : -1)
+					+ " model=" + (me != null ? me.ModelId : -1)
+					+ " -> character list " + string.Join(",", nums.ConvertAll(n => n.ToString()).ToArray()));
+				return;
+			}
+			if (kind == 5)
+			{
+				int user = session.AccountId ?? 0;
+				List<KeyValuePair<int, int>> cards = db.CardCounts(user);
+				TlWriter cardsBody = TlWriter.Bare(8 + cards.Count * 8).U32((uint)cards.Count);
+				foreach (KeyValuePair<int, int> card in cards)
+				{
+					cardsBody.U32((uint)card.Key).U32((uint)card.Value);
+				}
+				Send(stream, link, MyRoomAck(6, cardsBody.Payload()));
+				TlLog.Info("myroom kind 5 -> cards " + cards.Count);
+				return;
+			}
+			if (kind == (int)TlMyRoomPacket.TROPHY_LIST_REQ)
+			{
+				Send(stream, link, MyRoomAck((int)TlMyRoomPacket.TROPHY_LIST_ACK, TlWriter.Bare(8).U32(0).Payload()));
+				return;
+			}
+			if (kind == (int)TlMyRoomPacket.GET_CHARACTER_INFO_REQ)
+			{
+				session.PendingSuit = null;
+				int requested = reader.Remaining >= 2 ? reader.U16() : 0;
+				int show = requested > 0 ? requested : (me != null ? me.ModelId : 0);
+				byte[] look = me != null ? Appearance(me, show) : new byte[34];
+				Send(stream, link, MyRoomAck((int)TlMyRoomPacket.GET_CHARACTER_INFO_ACK, look));
+				TlLog.Info("myroom kind 8 character " + show);
+				return;
+			}
+			if (kind == (int)TlMyRoomPacket.SAVE_CHARACTER_INFO_REQ)
+			{
+				session.PendingSuit = reader.Remaining >= 34 ? reader.Bytes(34) : null;
+				Send(stream, link, MyRoomAck((int)TlMyRoomPacket.SAVE_CHARACTER_INFO_ACK, null));
+				TlLog.Info("suit held bytes=" + (session.PendingSuit != null ? session.PendingSuit.Length : 0));
+				return;
+			}
+			if (kind == (int)TlMyRoomPacket.SAVE_BASIC_CHARACTER_REQ)
+			{
+				int requested = reader.Remaining >= 2 ? reader.U16() : 0;
+				if (requested > 0)
+				{
+					RememberModel(db, session, me, requested);
+				}
+				if (session.PendingSuit != null)
+				{
+					ApplySuit(db, session, me, session.PendingSuit);
+					session.PendingSuit = null;
+				}
+				Send(stream, link, MyRoomAck((int)TlMyRoomPacket.SAVE_BASIC_CHARACTER_ACK, null));
+				TlLog.Info("myroom kind 14 character " + requested);
+				return;
+			}
+			TlLog.Info("myroom kind " + kind + " bytes=" + reader.Remaining);
+		}
+
+		private static byte[] MyRoomAck(int kind, byte[] data)
+		{
+			TlWriter w = new TlWriter((int)TlAgentPacket.MYROOM_ENVELOPE_ACK).U8(kind);
+			if (data != null && data.Length > 0)
+			{
+				w.Bytes(data);
+			}
+			return w.Payload();
+		}
+
+		// ------------------------------------------------------------------
+		// Community (opcode 87). Wire layouts below are copied field by field
+		// from the reference server (AgentServer.Packet.Send.* and
+		// CommunityHandle), which is the only place these were ever written
+		// down. Two details there are easy to get wrong and both were wrong
+		// here before:
+		//
+		//  1. Every community string is u32 byte-length + Big5 bytes. That is
+		//     measured off the live client: ADD_FRIEND arrives as
+		//       05 00 00 00 "test2"  01 00 00 00 " "  00 00
+		//     The reference server's WriteAnsiFixed_intSize emits a two byte
+		//     prefix instead, which is why copying it verbatim desyncs.
+		//  2. The sub-opcode follows opcode 87 directly and may be one byte or
+		//     a full i16. Rather than guess, latch the width from the client's
+		//     own server-list request and reuse it for every reply.
+		// ------------------------------------------------------------------
+		private static volatile bool CommunityWideSub;
+
+		private static void HandleCommunity(NetworkStream stream, TlLink link, TlDb db, Session session, string remote, TlReader reader)
+		{
+			int b0 = reader.U8();
+			int sub;
+			bool wide = CommunityWideSub;
+			if (b0 == 0xFF)
+			{
+				sub = reader.U16();
+			}
+			else
+			{
+				sub = b0;
+				if (sub == 0)
+				{
+					// sub 0 carries no fields, so the leftover bytes are the only
+					// evidence of the sub-opcode width: 0 bytes -> u8, a single
+					// 0x00 -> i16.
+					if (reader.Remaining == 0)
+					{
+						wide = false;
+						CommunityWideSub = false;
+					}
+					else if (reader.Remaining >= 1 && reader.PeekU8() == 0)
+					{
+						wide = true;
+						CommunityWideSub = true;
+					}
+				}
+				if (wide && reader.Remaining >= 1)
+				{
+					reader.U8();   // drop the i16 high byte of the sub-opcode
+				}
+			}
+			TlLog.Info("COMMREQ(87) sub=" + sub + " wide=" + (wide ? 1 : 0)
+				+ " rem=" + reader.Remaining + " hex=" + reader.PeekHex(80));
+
+			if (sub == 0)
+			{
+				// GET_COMMUNITY_AGENT_SERVER_REQ -> ACK:
+				//   u8 count | (u32 len + Big5 ip) | i32 port
+				string host = string.IsNullOrEmpty(AdvertisedHost) ? "127.0.0.1" : AdvertisedHost;
+				TlWriter list = TlWriter.Bare(64);
+				list.U8(1);
+				list.Ansi(host);
+				list.U32(TlCommunityHost.Port);
+				Send(stream, link, Community(1, list.Payload(), wide));
+				TlLog.Info("community server advertised " + host + ":" + TlCommunityHost.Port);
+				return;
+			}
+
+			if (sub == 2)
+			{
+				// ADD_FRIEND_REQ: u32 len + Big5 nick, u32 len + Big5 message, i16 group
+				// ADD_FRIEND_ACK (3): u32 len + Big5 nick, i32 farmUnique, i16 group
+				// ADD_FRIEND_FAIL_ACK (4): u32 len + Big5 nick, u8 0
+				//
+				// The client builds the roster entry from sub 3 itself, so the
+				// relation is made mutual here and the same sub 3 is pushed over
+				// the other player's live socket. That is what makes an added
+				// friend show up immediately on both sides; a server-side queue
+				// never reached the other client and left a pending row that
+				// re-popped the request dialog on every login.
+				string target = reader.Ansi();
+				string message = reader.Ansi();
+				int group = reader.Remaining >= 2 ? reader.U16() : 0;
+				int me = session.AccountId ?? 0;
+				string myNick = NicknameOf(db, me);
+				TlCharacter other = (string.IsNullOrEmpty(target) || db == null)
+					? null : db.FindByNickname(target);
+				if (me <= 0 || target.Length == 0 || other == null || other.AccountId == me || myNick.Length == 0)
+				{
+					Send(stream, link, Community(4, TlWriter.Bare(32).Ansi(target).U8(0).Payload(), wide));
+					TlLog.Info("community add friend rejected '" + target + "'");
+					return;
+				}
+				AddFriendOf(me, target);
+				AddFriendOf(other.AccountId, myNick);
+				// ---- ADD_FRIEND_ACK (sub 3) ----------------------------------
+				// The requester's client only pops "已送出好友邀請" and only
+				// puts the row into the 等待確認 list when it receives sub 3.
+				// Verified against the reference implementation
+				// (TalesRunner-HK-2013 AddFriendSuccess.cs):
+				//   STR nick | u32 0 | i16 group | u64 0
+				// and against this client's handler at 0x9499CD:
+				//   0x9499EF 0x919560 STR -> nick
+				//   0x9499FF vtbl+0xC u32
+				//   0x949A0D vtbl+0xC u16
+				//   0x949A18 0x91A8A0(conn+0x40, &nick)   ; pending set insert
+				//   0x949A80 rec+0xCD = 0
+				//   0x949A8E rec+0xCC = 0                 ; not blocked
+				//   0x949AA0 rec+0xC8 = <u32>             ; status
+				// The previous build answered with sub 6, which the client
+				// treats as a settled roster row - no toast, no pending row.
+				TlWriter addAck = TlWriter.Bare(64);
+				addAck.Ansi(target).U32(0).U16((ushort)(group & 0xFFFF)).U64(0);
+				Send(stream, link, Community(3, addAck.Payload(), wide));
+				// The target still needs a settled roster row, otherwise the
+				// new friend only shows up after their next login.
+				PushToUser(other.AccountId, Community(6, FriendEntry(myNick, 0, FriendGroup()), false));
+				TlLog.Info("community add friend '" + target + "' mutual with usernum "
+					+ other.AccountId + " msg='" + message + "'");
+				return;
+			}
+
+			if (sub == 5)
+			{
+				// GET_FRIEND_LIST_ACCEPTED_REQ -> 6 (accepted) + 7 (waiting).
+				// The client rebuilds the whole window from these two, so both
+				// must always be sent, even when empty.
+				SendFriendLists(stream, link, db, session, wide);
+				return;
+			}
+
+			if (sub == 10)
+			{
+				// GET_FRIEND_LIST_IN_GROUP_REQ: u32 len + Big5 group name, u8 0
+				// (log: sub=10 rem=5 hex=00-00-00-00-00 for the empty group).
+				//
+				// This sub-opcode does not exist in the reference enum, but the
+				// client definitely sends it and it carries a group name, so it
+				// is the per-group member query the 友達 tree issues right
+				// before drawing a node.
+				//
+				// The answer must be sub 6 rows, NOT sub 11. sub 11 is
+				// DECLINE_FRIEND_REQ (0x94A062): it updates rec+0xC8 / rec+0xC0
+				// and then *sends a packet back* at 0x94A1CF, formatting a
+				// message with the string at 0xB574C4. Feeding it as a member
+				// row created records the tree never bound to a node, which is
+				// why the group node stayed empty even though the roster cache
+				// held the friend.
+				string group = reader.Remaining >= 4 ? reader.Ansi() : "";
+				int me = session.AccountId ?? 0;
+				List<string> inGroup = FriendsOf(me);
+				// sub 6 alone did not put anything under the group node (log:
+				// sub=10 rem=12 hex=07 "Friends" 00 -> "1 sub6 rows" and the
+				// 友達 tab still drew nothing). sub 6 only fills the roster
+				// cache at edi+0xA330; what a tab actually paints is the list
+				// vector at edi+0xA35C, and the only opcode that fills it is
+				// sub 39 (0x94AB17, mode 0 = clear then push_back one 0x24 byte
+				// row per entry). So answer the group query with a sub 39 too.
+				//
+				// friendopt.ini:  grouplist=39|6|11|both
+				//   39   - sub 39 mode 0 list only (default)
+				//   6    - sub 6 roster rows only (previous behaviour)
+				//   11   - sub 11 rows only
+				//   both - sub 6 roster rows and then the sub 39 list
+				string how = FriendOpt("grouplist", "6");
+				if (how == "6" || how == "both" || how == "11")
+				{
+					foreach (string nick in inGroup)
+					{
+						if (how == "11")
+						{
+							TlWriter row = TlWriter.Bare(48);
+							row.Ansi(nick).U32(0).U8(FriendGroup() & 0xFF);
+							Send(stream, link, Community(11, row.Payload(), wide));
+						}
+						else
+						{
+							Send(stream, link, Community(6, FriendEntry(nick, 0, FriendGroup()), wide));
+						}
+					}
+				}
+				if (how == "39" || how == "both")
+				{
+					TlWriter l = TlWriter.Bare(256);
+					l.U8(0);                            // mode 0 = whole list
+					l.U32(inGroup.Count);
+					foreach (string nick in inGroup)
+					{
+						l.U16((ushort)(FriendGroup() & 0xFFFF));
+						l.U8(0);                        // 0 = normal row
+						l.Ansi(nick);
+					}
+					Send(stream, link, Community(39, l.Payload(), wide));
+				}
+				TlLog.Info("community group '" + group + "' -> " + inGroup.Count
+					+ " rows via " + how);
+				return;
+			}
+
+			if (sub == 8 || sub == 11 || sub == 14 || sub == 19 || sub == 26)
+			{
+				// ACCEPT(8) DECLINE(11) BLOCK(14) UNBLOCK(19) CANCEL(26)
+				// Request body is always u32 len + Big5 nick.
+				string target = reader.Ansi();
+				int me = session.AccountId ?? 0;
+				string myNick = NicknameOf(db, me);
+				TlCharacter other = db != null ? db.FindByNickname(target) : null;
+				int otherNum = other != null ? other.AccountId : 0;
+				if (me > 0 && target.Length > 0)
+				{
+					if (sub == 8)
+					{
+						// Accept: both sides gain each other, and the other
+						// client gets the roster entry pushed right away.
+						RemovePendingOf(me, target);
+						AddFriendOf(me, target);
+						if (otherNum > 0 && myNick.Length > 0)
+						{
+							AddFriendOf(otherNum, myNick);
+						}
+					}
+					else if (sub == 11)
+					{
+						RemovePendingOf(me, target);
+					}
+					else if (sub == 26 && otherNum > 0 && myNick.Length > 0)
+					{
+						RemovePendingOf(otherNum, myNick);
+					}
+				}
+				int ackSub;
+				TlWriter body = TlWriter.Bare(48);
+				if (sub == 8)
+				{
+					// sub 9 (0x94B09A) reads no fields at all.
+					ackSub = 9;
+					if (otherNum > 0 && myNick.Length > 0)
+					{
+						PushToUser(otherNum, Community(6, FriendEntry(myNick, 0, FriendGroup()), false));
+					}
+				}
+				else
+				{
+					// DECLINE 12, BLOCK 15, UNBLOCK 18, CANCEL 27 - all nick only.
+					ackSub = sub == 11 ? 12 : (sub == 14 ? 15 : (sub == 19 ? 18 : 27));
+					body.Ansi(target);
+				}
+				Send(stream, link, Community(ackSub, body.Payload(), wide));
+				TlLog.Info("community friend op " + sub + " '" + target + "' -> ack " + ackSub);
+				SendFriendLists(stream, link, db, session, wide);
+				return;
+			}
+
+			if (sub == 20)
+			{
+				// DELETE_FRIEND_REQ -> 21 ACK (nick only), 22 FAIL (nick + i16 err)
+				string target = reader.Ansi();
+				int me = session.AccountId ?? 0;
+				if (me > 0 && target.Length > 0)
+				{
+					RemoveFriendOf(me, target);
+					TlCharacter other = db != null ? db.FindByNickname(target) : null;
+					if (other != null)
+					{
+						RemoveFriendOf(other.AccountId, NicknameOf(db, me));
+					}
+				}
+				Send(stream, link, Community(21, TlWriter.Bare(40).Ansi(target).Payload(), wide));
+				TlLog.Info("community delete friend '" + target + "'");
+				SendFriendLists(stream, link, db, session, wide);
+				return;
+			}
+
+			if (sub == 29)
+			{
+				// GET_REQUESTED_TO_ME_REQ -> 30 carries exactly one requester
+				// nickname and the client pops "X さんが友達申請をしました" from
+				// it. Friendship is made mutual at add time, so there is never
+				// anything pending: stay silent. Sending a name here is what
+				// kept re-opening the dialog on every login.
+				List<string> pending = PendingOf(session.AccountId ?? 0);
+				TlLog.Info("community requested-to-me " + pending.Count + " (none reported)");
+				return;
+			}
+
+			if (sub == 31)
+			{
+				// GET_FRIEND_GROUP_REQ. The client sends it with NO body at all
+				// (log: sub=31 rem=0), so it is a plain "give me the groups".
+				SendFriendGroup(stream, link, wide);
+				return;
+			}
+
+			if (sub == 34)
+			{
+				// GROUP_MOVE_MEMBER_REQ: i16 group, u32 len + Big5 nick -> 35 ACK: u8 0
+				Send(stream, link, Community(35, TlWriter.Bare(4).U8(0).Payload(), wide));
+				TlLog.Info("community group move member");
+				return;
+			}
+
+			if (sub == 38)
+			{
+				// COMMUNITY_38_REQ -> COMMUNITY_38_ACK (39).
+				//
+				// 0x94AB17 (sub 39) is the list model builder:
+				//   0x94AB22 vtbl+0xC u8   -> mode   (0..3, jump table 0x94B194)
+				//   0x94AB30 vtbl+0xC u32  -> count
+				//   mode 0 (0x94AB5F):
+				//     ecx = edi+0xA35C ; call 0x70E030   ; CLEAR the vector
+				//     loop count times:
+				//       u16            (raw 2 bytes)
+				//       BOOL           (0x919540, one byte)
+				//       STR            (0x919560)
+				//       0x945BF0(edi+0xA35C, &row)       ; push_back, stride 0x24
+				//   modes 1..3 (0x94ABCC / 0x94AC4F / 0x94ACDA):
+				//     same three fields, but each row is looked up in the map at
+				//     edi+0xA360 and only applied when it already exists -
+				//     otherwise the client formats 0xB57498 / 0xB5746C.
+				//
+				// So mode 0 is the only "here is the whole list" call, and it
+				// wipes the vector first. The old reply was `u8 mode | u32 0`,
+				// i.e. an unconditional clear with nothing put back, which is
+				// exactly why both tabs stayed blank and the block tab looked
+				// truncated: its root node survived but the rows were erased.
+				int mode = reader.Remaining > 0 ? reader.U8() : 0;
+				// mode 0 turned out to be the 遮断 (blocked) list, not the friend
+				// list: with rows in it the client drew them under the 遮断 tab,
+				// and clicking one sent a request the server does not answer,
+				// which left the row nameless and forced a relog. Nothing is
+				// blocked on this server, so mode 0 must stay empty.
+				//
+				// STRUCTURE (corrected in v20). edi+0xA35C / +0xA360 / +0xA364
+				// are begin / end / cap of ONE std::vector - 0x94F3B8 in the
+				// destructor chain frees them in order, so 0xA360 is NOT a map.
+				// Rows are 0x24 bytes: { u16 key; std::string name; bool flag }.
+				//   mode 0 (0x94AB5F): 0x70E030 CLEARS the vector, then loops
+				//                      `count` times reading one row each.
+				//   mode 1..3 (0x94ABCC / 0x94AC4F / 0x94ACDA): reads exactly
+				//                      ONE row, no loop at all, then calls
+				//                      0x931A10 over the vector to dedupe and
+				//                      push_back only when it is not present
+				//                      (cmp ecx,esi / jne -> 0xB57498 "dup").
+				// Sending `count = N` with N rows to mode 1 therefore left N-1
+				// rows unread, and the row key 0 put the friend at the TOP of
+				// the tree, which is why it rendered as if it were a group.
+				//
+				// friendopt.ini:
+				//   listrows = empty (default) | friend | all
+				//     empty  - nothing anywhere (遮断 looks clean)
+				//     friend - roster into modes 1..3, 遮断 stays empty
+				//     all    - roster into every mode, 遮断 included (experiment)
+				//   rowgroup = the u16 key written into each row (tree parent /
+				//              depth). 0 renders at the top level; 1 nests under
+				//              the node sub 32 created.
+				//   rowflag  = the bool written into each row.
+				string opt = FriendOpt("listrows", "empty");
+				bool wantRows = opt == "all" || (opt == "friend" && mode != 0);
+				// When the player expands a node the client echoes the node back:
+				//   u8 mode | u16 key | u8 flag | STR name
+				// live log: sub=38 rem=13 hex=02-00-00-01-05-00-00-00 "test2"
+				// i.e. mode=2, key=0, flag=1, name="test2". That key is the id the
+				// client itself assigned to the node, so answering with it is far
+				// better than guessing a constant in friendopt.ini.
+				int echoKey = -1;
+				string echoName = "";
+				if (reader.Remaining >= 3)
+				{
+					echoKey = reader.U16();
+					if (reader.Remaining >= 1)
+					{
+						reader.U8();                      // flag
+					}
+					if (reader.Remaining >= 4)
+					{
+						try
+						{
+							echoName = reader.Ansi();
+						}
+						catch (EndOfStreamException)
+						{
+							echoName = "";
+						}
+					}
+				}
+				int rowGroup = echoKey >= 0 ? echoKey : FriendRowGroup();
+				int rowFlag = FriendRowFlag();
+				List<string> rows = FriendsOf(session.AccountId ?? 0);
+				if (echoKey >= 0)
+				{
+					TlLog.Info("community list mode " + mode + " echo key=" + echoKey
+						+ " flag=" + rowFlag + " name='" + echoName + "'");
+				}
+				if (wantRows && mode == 0)
+				{
+					// mode 0 is the only branch that consumes `count` rows.
+					TlWriter bulk = TlWriter.Bare(256);
+					bulk.U8(0).U32(rows.Count);
+					foreach (string nick in rows)
+					{
+						bulk.U16((ushort)(rowGroup & 0xFFFF));
+						bulk.U8(rowFlag & 0xFF);
+						bulk.Ansi(nick);
+					}
+					Send(stream, link, Community(39, bulk.Payload(), wide));
+					TlLog.Info("community list mode 0 -> " + rows.Count
+						+ " rows key=" + rowGroup + " flag=" + rowFlag);
+					return;
+				}
+				if (wantRows && rows.Count > 0)
+				{
+					// modes 1..3 read exactly one row per packet, so replay one
+					// packet per friend; the client dedupes with 0x931A10.
+					//
+					// rowgroup=auto replays the same friend once per candidate
+					// key (0..3) so a single click tells us which key nests the
+					// row under the sub 32 node and which one leaves it at the
+					// top level.
+					string keySpec = FriendOpt("rowgroup", "");
+					int[] keys = keySpec == "auto"
+						? new int[] { 0, 1, 2, 3 }
+						: new int[] { FriendRowGroup() };
+					foreach (int key in keys)
+					{
+						foreach (string nick in rows)
+						{
+							TlWriter one = TlWriter.Bare(128);
+							one.U8(mode).U32(1)
+							   .U16((ushort)(key & 0xFFFF))
+							   .U8(rowFlag & 0xFF)
+							   .Ansi(nick);
+							Send(stream, link, Community(39, one.Payload(), wide));
+						}
+					}
+					TlLog.Info("community list mode " + mode + " -> " + rows.Count
+						+ " rows keys=" + string.Join(",", keys) + " flag=" + rowFlag);
+					return;
+				}
+				// listrows=empty -> a clean, empty list for every mode.
+				TlWriter blank = TlWriter.Bare(16);
+				blank.U8(mode).U32(0);
+				Send(stream, link, Community(39, blank.Payload(), wide));
+				TlLog.Info("community list mode " + mode + " -> empty");
+				return;
+			}
+
+			if (sub == 44)
+			{
+				// MODIFY_MEMO_REQ: nick, memo -> 45 ACK: i32 0, nick, memo
+				string nick = reader.Ansi();
+				string memo = reader.Ansi();
+				TlWriter m = TlWriter.Bare(48);
+				m.I32(0).Ansi(nick).Ansi(memo);
+				Send(stream, link, Community(45, m.Payload(), wide));
+				TlLog.Info("community memo '" + nick + "' = '" + memo + "'");
+				return;
+			}
+
+			if (sub == 45)
+			{
+				// The client sends 45 and 47 as *requests* with an empty body
+				// (the reference enum labels them as ACKs, so its numbering is
+				// off by one here). The previous build answered them with 46
+				// and 48 and the friend window stayed healthy, so keep that.
+				Send(stream, link, Community(46, TlWriter.Bare(16).Ansi(" ").Payload(), wide));
+				return;
+			}
+
+			if (sub == 47)
+			{
+				Send(stream, link, Community(48, TlWriter.Bare(8).U32(0).Payload(), wide));
+				return;
+			}
+
+			if (sub == 46)
+			{
+				Send(stream, link, Community(47, TlWriter.Bare(8).U8(0).I32(0).Payload(), wide));
+				return;
+			}
+
+			TlLog.Info("community sub " + sub + " unhandled bytes=" + reader.Remaining
+				+ " hex=" + reader.PeekHex(48));
+		}
+
+		/// <summary>
+		/// Runtime-tunable friend-window knobs, read straight out of
+		/// friendopt.ini on every use so a value can be changed and the window
+		/// reopened without restarting the server.
+		///
+		///   group=0        group index stamped on every roster row
+		///   gname1=        first string of the sub 32 group row (arg2)
+		///   gname2=Friends second string of the sub 32 group row (arg1)
+		///
+		/// Missing file or unreadable line falls back to the defaults.
+		/// </summary>
+		private static string FriendOpt(string key, string fallback)
+		{
+			try
+			{
+				if (File.Exists("friendopt.ini"))
+				{
+					foreach (string raw in File.ReadAllLines("friendopt.ini"))
+					{
+						string line = raw.Trim();
+						if (line.Length == 0 || line[0] == '#' || line[0] == ';')
+						{
+							continue;
+						}
+						int eq = line.IndexOf('=');
+						if (eq <= 0)
+						{
+							continue;
+						}
+						if (string.Equals(line.Substring(0, eq).Trim(), key, StringComparison.OrdinalIgnoreCase))
+						{
+							return line.Substring(eq + 1).Trim();
+						}
+					}
+				}
+			}
+			catch (IOException)
+			{
+			}
+			catch (UnauthorizedAccessException)
+			{
+			}
+			return fallback;
+		}
+
+		private static int FriendGroup()
+		{
+			int g;
+			return int.TryParse(FriendOpt("group", "0"), out g) ? g : 0;
+		}
+
+		// The u16 that goes into a sub 39 display row. It decides where the row
+		// lands in the tree: 0 puts it at the top level (which is why the friend
+		// looked like a group), 1 nests it under the node that sub 32 created.
+		// Kept separate from `group` because sub 6's rec+0xA8 and this row key
+		// may not want the same value.
+		private static int FriendRowGroup()
+		{
+			int g;
+			string v = FriendOpt("rowgroup", "");
+			if (v.Length > 0 && int.TryParse(v, out g))
+			{
+				return g;
+			}
+			return FriendGroup();
+		}
+
+		// The bool that goes into a sub 39 display row.
+		private static int FriendRowFlag()
+		{
+			int f;
+			return int.TryParse(FriendOpt("rowflag", "0"), out f) ? f : 0;
+		}
+
+		private static string NicknameOf(TlDb db, int userNum)
+		{
+			if (db == null || userNum <= 0)
+			{
+				return "";
+			}
+			TlCharacter me = db.FindByUserNum(userNum);
+			return me != null && me.Nickname != null ? me.Nickname : "";
+		}
+
+		/// <summary>
+		/// One roster entry, byte for byte as sub 6 (0x949D95) consumes it.
+		///
+		/// The record the client builds is 0xD0 bytes and lives at esp+0x104
+		/// for the duration of the handler; the parse fills it like this:
+		///
+		///   0x949DB6  0x919560  STR        -> rec+0x00  nickname
+		///   0x949DC5  0x919540  BOOL       -> rec+0xCC  BLOCKED flag
+		///   0x949DD4  0x919540  BOOL       -> rec+0xCD
+		///   0x949DE4  vtbl+0xC  u8         -> rec+0xC8 (dword: status/farm)
+		///   0x949DF5  vtbl+0xC  u16        -> rec+0xA8 (group)
+		///   0x949E02  0x919560  STR        -> rec+0x24 (memo)
+		///   0x949E24  0x919970  USERINFO   -> rec+0x40 .. rec+0xA3
+		///   0x949E37  vtbl+0xC  u64        -> rec+0xB0
+		///   0x949E45  vtbl+0xC  u8         -> rec+0xBC
+		///
+		/// rec+0xCC is the BLOCK flag, not a "settled" marker. Two other
+		/// handlers prove it:
+		///   0x94A422  mov byte ptr [esi+0xCC], 1   ; block
+		///   0x94A582  mov byte ptr [esi+0xCC], 0   ; unblock
+		/// and sub 6 only fires 0x91A5C0 ("send onlineme to %s") when the flag
+		/// is 0, i.e. it asks for the status of friends but never of blocked
+		/// users. Sending 1 put every roster row in the 遮断 tab, and because
+		/// sub 19 (unblock) replayed the roster afterwards, every "遮断解除"
+		/// click re-added another blocked row.
+		///
+		/// 0x919970 is the shared "read a character info block" routine (15
+		/// call sites: room join, farm, user info, ...). It reads
+		///   u32 | u32 | u32 | u32 | STR | STR | u64 | u64 | u8 | u8 | u32 | u32
+		/// into rec+0x40/+0x4C/+0x48/+0x44/+0x50/+0x6C/+0x88/+0x90/+0x98/
+		/// +0x99/+0x9C/+0xA0. The previous build stopped right after the memo,
+		/// so every sub 6 row ran out of bytes inside that block and the parse
+		/// never reached the push_back at 0x949EB9.
+		/// </summary>
+		private static byte[] FriendEntry(string nick, int status, int group)
+		{
+			TlWriter w = TlWriter.Bare(160);
+			w.Ansi(nick);                              // rec+0x00
+			w.U8(0);                                   // rec+0xCC blocked = false
+			w.U8(0);                                   // rec+0xCD
+			w.U8(status & 0xFF);                       // rec+0xC8 status (0 = offline)
+			w.U16((ushort)(group & 0xFFFF));           // rec+0xA8 group
+			w.Ansi("");                                // rec+0x24 memo
+			w.U32(0);                                  // rec+0x40 userinfo.0
+			w.U32(0);                                  // rec+0x4C userinfo.1
+			w.U32(0);                                  // rec+0x48 userinfo.2
+			w.U32(0);                                  // rec+0x44 userinfo.3
+			w.Ansi(nick);                              // rec+0x50 display name
+			w.Ansi("");                                // rec+0x6C
+			w.U64(0);                                  // rec+0x88
+			w.U64(0);                                  // rec+0x90
+			w.U8(0);                                   // rec+0x98
+			w.U8(0);                                   // rec+0x99
+			w.U32(0);                                  // rec+0x9C
+			w.U32(0);                                  // rec+0xA0
+			w.U64(0);                                  // rec+0xB0
+			w.U8(0);                                   // rec+0xBC
+			return w.Payload();
+		}
+
+		/// <summary>
+		/// Replay the roster as one sub 6 per friend, then sub 7.
+		///
+		/// sub 7 (0x949F00) carries no payload: it re-sorts the roster and calls
+		/// 0x9193B0, which is what actually dials the community port:
+		///   0x9193B8  mov byte ptr [esi+0xA0A5], 1
+		///   0x9193CD  test al,al                    ; [esi+0xA064] connected?
+		///   0x9193CF  jne done
+		///   0x9193D8  call dword ptr [0xaf020c]     ; connect
+		/// Without it the client never opens 9502 and every friend action says
+		/// "コミュニティー サーバーに接続できませんでした。"
+		/// </summary>
+		private static void SendFriendLists(NetworkStream stream, TlLink link, TlDb db, Session session, bool wide)
+		{
+			int me = session.AccountId ?? 0;
+			// Order matters: the 友達 tab is a group tree, so the group node has
+			// to exist before the roster rows that hang off it are delivered.
+			// Previously the rows went out first and the only thing that ever
+			// created a node was the separate sub 31 request.
+			SendFriendGroup(stream, link, wide);
+			List<string> friends = FriendsOf(me);
+			foreach (string nick in friends)
+			{
+				Send(stream, link, Community(6, FriendEntry(nick, 0, FriendGroup()), wide));
+			}
+			TlLog.Info("community friend roster replayed " + friends.Count + " rows");
+			Send(stream, link, Community(7, null, wide));
+		}
+
+		/// <summary>
+		/// GET_FRIEND_GROUP_ACK (sub 32, handler 0x949FDF).
+		///
+		///   0x94A017 0x919560 -> str_a   (first string on the wire)
+		///   0x94A026 0x919560 -> str_b   (second string on the wire)
+		///   0x94A03A push &str_b
+		///   0x94A042 push &str_a         ; last push = arg1
+		///   0x94A043 call [eax+0xA4C]    ; __thiscall -> arg1 = str_a, arg2 = str_b
+		///
+		/// So the wire order is (name, parent). The client echoes str_a back as
+		/// the group name in its sub 10 member query, which confirms str_a is
+		/// the node key. Both strings stay configurable from friendopt.ini so
+		/// the pair can be swapped without a rebuild.
+		/// </summary>
+		private static void SendFriendGroup(NetworkStream stream, TlLink link, bool wide)
+		{
+			TlWriter g = TlWriter.Bare(64);
+			string a = FriendOpt("gname1", "Friends");
+			string b = FriendOpt("gname2", "");
+			g.Ansi(a).Ansi(b);
+			Send(stream, link, Community(32, g.Payload(), wide));
+			TlLog.Info("community friend group -> ('" + a + "', '" + b + "')");
+		}
+
+		/// <summary>
+		/// Community sub-opcode is always a single byte on the wire; values
+		/// above 0xFE escape as FF + u16. The client's dispatcher at 0x9495E0
+		/// reads exactly one byte and only falls back to a u16 on 0xFF, so the
+		/// old "wide" echo (which mirrored how the request happened to be
+		/// framed) could emit a two-byte sub and shift the whole body.
+		/// </summary>
+		private static byte[] Community(int sub, byte[] fields, bool wide)
+		{
+			TlWriter w = new TlWriter((int)TlAgentPacket.COMMUNITY_ENVELOPE);
+			TlWriter op = TlWriter.Bare(4);
+			TlOpcode.Write(op, sub);
+			w.Bytes(op.Payload());
+			if (fields != null && fields.Length > 0)
+			{
+				w.Bytes(fields);
+			}
+			return w.Payload();
+		}
+
+		/// <summary>
+		/// Push a payload to every live socket owned by a user number. Used to
+		/// hand a friend request / roster entry to the other party while it is
+		/// still logged in, instead of leaving it in a queue that only drains
+		/// on their next login.
+		/// </summary>
+		private static void PushToUser(int userNum, byte[] payload)
+		{
+			if (userNum <= 0 || payload == null)
+			{
+				return;
+			}
+			List<Live> targets = new List<Live>();
+			lock (SendLock)
+			{
+				foreach (Live live in Lives)
+				{
+					if (live.UserNum == userNum && live.Stream != null && live.Link != null)
+					{
+						targets.Add(live);
+					}
+				}
+			}
+			foreach (Live target in targets)
+			{
+				try
+				{
+					Send(target.Stream, target.Link, payload);
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("community push to " + userNum + " failed " + ex.Message);
+				}
+			}
+		}
+
+		private static void HandleRoom(NetworkStream stream, TlLink link, TlDb db, Session session, string remote, TlReader reader)
+		{
+			if (reader.Remaining < 1)
+			{
+				return;
+			}
+			int b0 = reader.U8();
+			int sub = b0 == 0xFF ? reader.U16() : b0;
+			if (sub == (int)TlAgentPacket.FARM_OBJECT_LOCK_INFO_REQ)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_OBJECT_LOCK_INFO_ACK).U32(0).Payload());
+				return;
+			}
+			if (sub == (int)TlAgentPacket.CHAT)
+			{
+				if (reader.Remaining < 2)
+				{
+					return;
+				}
+				int len = reader.U16();
+				if (len <= 0 || reader.Remaining < len)
+				{
+					return;
+				}
+				byte[] buf = reader.Bytes(len);
+				int index = session.GameIndex ?? 0;
+				byte[] chat = new TlWriter((int)TlAgentPacket.CHAT).U8(index).U16(buf.Length).Bytes(buf).Payload();
+				List<int> users = RoomUsers(session.RoomId);
+				if (users.Count == 0)
+				{
+					Send(stream, link, chat);
+				}
+				else
+				{
+					SendRoomNotes(NotesFor(users, chat));
+				}
+				TlLog.Info("room chat index " + index + " bytes " + buf.Length + " -> " + (users.Count == 0 ? 1 : users.Count));
+				return;
+			}
+			if (sub == 543)
+			{
+				if (reader.Remaining < 1)
+				{
+					return;
+				}
+				bool ready = reader.U8() != 0;
+				int index = session.GameIndex ?? 0;
+				int readyRoomId = session.RoomId;
+				lock (RoomsLock)
+				{
+					GameRoom readyRoom;
+					if (readyRoomId > 0 && Rooms.TryGetValue(readyRoomId, out readyRoom))
+					{
+						foreach (Seat seat in readyRoom.Seats)
+						{
+							if (seat.Index == index)
+							{
+								seat.Ready = ready;
+								break;
+							}
+						}
+					}
+				}
+				byte[] status = new TlWriter((int)TlAgentPacket.READY_STATUS).U8(index).Bool(ready).Payload();
+				List<int> users = RoomUsers(session.RoomId);
+				if (users.Count == 0)
+				{
+					Send(stream, link, status);
+				}
+				else
+				{
+					SendRoomNotes(NotesFor(users, status));
+				}
+				TlLog.Info("room ready index " + index + " " + (ready ? 1 : 0));
+				return;
+			}
+			if (sub == (int)TlAgentPacket.UNK_518 || sub == (int)TlAgentPacket.COUNTER_REPORT)
+			{
+				TlLog.Info("room sub " + sub + " report");
+				return;
+			}
+			if (sub == (int)TlAgentPacket.CHANGE_MAP_REQ)
+			{
+				if (reader.Remaining != 2)
+				{
+					TlLog.Info("room map rejected bytes=" + reader.Remaining);
+					return;
+				}
+				int map = reader.U16();
+				byte[] changed = new TlWriter((int)TlAgentPacket.MAP_CHANGED).U16(map).Payload();
+				Send(stream, link, changed);
+				int userNum = session.AccountId ?? 0;
+				List<int> others = new List<int>();
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (session.RoomId > 0 && Rooms.TryGetValue(session.RoomId, out room))
+					{
+						room.Map = map;
+						foreach (Seat seat in room.Seats)
+						{
+							if (seat.UserNum != userNum)
+							{
+								others.Add(seat.UserNum);
+							}
+						}
+					}
+				}
+				SendRoomNotes(NotesFor(others, changed));
+				TlLog.Info("room map " + map);
+				return;
+			}
+			if (sub == 575)
+			{
+				if (reader.Remaining < 3)
+				{
+					TlLog.Info("room start truncated bytes=" + reader.Remaining);
+					return;
+				}
+				int map = reader.U16();
+				int mode = reader.U8();
+				int index = session.GameIndex ?? 0;
+				int master = -1;
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (session.RoomId > 0 && Rooms.TryGetValue(session.RoomId, out room))
+					{
+						master = room.Master;
+					}
+				}
+				if (master < 0 || index != master)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.REUQEST_CANT_START_COUNTING_ACK).Payload());
+					TlLog.Info("room start denied index " + index + " master " + master);
+					return;
+				}
+				byte[] ack = new TlWriter((int)TlAgentPacket.REQUEST_START_COUNTING_ACK).Payload();
+				List<int> users = RoomUsers(session.RoomId);
+				if (users.Count == 0)
+				{
+					Send(stream, link, ack);
+				}
+				else
+				{
+					SendRoomNotes(NotesFor(users, ack));
+				}
+				TlLog.Info("room start counting map " + map + " mode " + mode + " -> " + (users.Count == 0 ? 1 : users.Count));
+				return;
+			}
+			if (sub == 548)
+			{
+				return;
+			}
+			if (sub == 581)
+			{
+				if (reader.Remaining < 7)
+				{
+					TlLog.Info("room go truncated bytes=" + reader.Remaining);
+					return;
+				}
+				int map = reader.U16();
+				int mode = reader.U8();
+				uint seed = reader.U32();
+				int index = session.GameIndex ?? 0;
+				int master = -1;
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (session.RoomId > 0 && Rooms.TryGetValue(session.RoomId, out room))
+					{
+						master = room.Master;
+						if (index == room.Master)
+						{
+							room.Loading = true;
+							room.Loaded.Clear();
+							room.Goals.Clear();
+							room.ResultSent = false;
+							if (map != 0)
+							{
+								room.Map = map;
+							}
+						}
+					}
+				}
+				if (master < 0 || index != master)
+				{
+					TlLog.Info("room go denied index " + index + " master " + master);
+					return;
+				}
+				byte[] loading = new TlWriter((int)TlAgentPacket.START_LOADING_ACK).U16(map).U32(seed).Payload();
+				List<int> users = RoomUsers(session.RoomId);
+				if (users.Count == 0)
+				{
+					Send(stream, link, loading);
+				}
+				else
+				{
+					SendRoomNotes(NotesFor(users, loading));
+				}
+				TlLog.Info("room loading map " + map + " mode " + mode + " seed " + seed + " -> " + (users.Count == 0 ? 1 : users.Count));
+				return;
+			}
+			if (sub == 587)
+			{
+				int userNum = session.AccountId ?? 0;
+				int index = session.GameIndex ?? 0;
+				int roomId = session.RoomId;
+				bool waiting = false;
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (roomId > 0 && Rooms.TryGetValue(roomId, out room) && room.Loading)
+					{
+						room.Loaded.Add(userNum);
+						waiting = true;
+					}
+				}
+				if (!waiting)
+				{
+					return;
+				}
+				byte[] ended = new TlWriter((int)TlAgentPacket.END_LOADING).U8(index).Payload();
+				List<int> users = RoomUsers(roomId);
+				if (users.Count > 0)
+				{
+					SendRoomNotes(NotesFor(users, ended));
+				}
+				SendRoomNotes(FinishLoadNotes(roomId));
+				TlLog.Info("room load end index " + index);
+				return;
+			}
+			if (sub == 628)
+			{
+				if (reader.Remaining < 16)
+				{
+					TlLog.Info("room goal truncated bytes=" + reader.Remaining);
+					return;
+				}
+				uint ms = reader.U32();
+				reader.U32();
+				reader.U32();
+				uint goal = reader.U32();
+				int index = session.GameIndex ?? 0;
+				int userNum = session.AccountId ?? 0;
+				int roomId = session.RoomId;
+				byte[] note = new TlWriter(629).U8(index).U32(ms).U32(goal).Payload();
+				List<int> users = RoomUsers(roomId);
+				if (users.Count == 0)
+				{
+					Send(stream, link, note);
+				}
+				else
+				{
+					SendRoomNotes(NotesFor(users, note));
+				}
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (roomId > 0 && Rooms.TryGetValue(roomId, out room))
+					{
+						bool have = false;
+						foreach (GoalMark one in room.Goals)
+						{
+							if (one.UserNum == userNum)
+							{
+								have = true;
+								break;
+							}
+						}
+						if (!have)
+						{
+							if (ms == 0)
+							{
+								ms = 3600000;
+							}
+							room.Goals.Add(new GoalMark { UserNum = userNum, Index = index, Milliseconds = ms });
+						}
+					}
+				}
+				TlLog.Info("room goal index " + index + " ms " + ms + " type " + goal);
+				NoteGoalWindow(roomId);
+				return;
+			}
+			if (sub == (int)TlAgentPacket.FARM_CHANGE_FARM_NAME_REQ)
+			{
+				TlLog.Info("FARMREQ(513) 720 rem=" + reader.Remaining + " hex=" + reader.PeekHex(64));
+				// 720 -> 721. The client sends the farm commands through the ROOM
+				// envelope (513) once it is inside a farm room, NOT through the farm
+				// envelope (333), so they have to be handled here.
+				// Request : U32 farmUnique + String name
+				// Reply   : bare opcode 721, U32 result + U32 farmUnique + String name
+				// Client parse site 0x95D7B6 adopts the new name only when result == 0
+				// AND farmUnique equals its own farm number, so both words must be
+				// echoed back verbatim.
+				int farmUnique = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : 0, session);
+				string newName = reader.Remaining >= 4 ? reader.String() : "";
+				if (newName.Length == 0 || newName.Length > 20)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_FARM_NAME).U32(1).U32(farmUnique).String("").Payload());
+					TlLog.Info("farm rename rejected len=" + newName.Length);
+					return;
+				}
+				SetFarmNameOf(farmUnique, newName);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_FARM_NAME).U32(0).U32(farmUnique).String(newName).Payload());
+				// Keep the client's myFarm block (334 sub 18) in step with the new
+				// name. The 721 reply only updates the dialog the player is typing
+				// in; the farm HUD and the lobby farm piece read myFarm.
+				Send(stream, link, FarmInfo(farmUnique, newName));
+				TlLog.Info("farm rename farm=" + farmUnique + " -> '" + newName + "'");
+				return;
+			}
+			if (sub == (int)TlAgentPacket.FARM_CHANGE_PUBLIC_MODE_REQ)
+			{
+				TlLog.Info("FARMREQ(513) 722 rem=" + reader.Remaining + " hex=" + reader.PeekHex(64));
+				// 722 -> 723.
+				// Request : U32 farmUnique + String password (empty string = public)
+				// Reply   : bare opcode 723, U32 result; only when result == 0 does the
+				//           client keep reading U32 farmUnique + U8 publicMode (0x95D8D3).
+				// A non-zero result jumps to onRecvFarmChangePublicModeFailed and the
+				// client just shows an error string.
+				int farmUnique = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : 0, session);
+				string password = reader.Remaining >= 4 ? reader.String() : "";
+				bool isPublic = password.Length == 0;
+				SetFarmPublicOf(farmUnique, isPublic);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_PUBLIC_MODE_FAILED).U32(0).U32(farmUnique).Bool(isPublic).Payload());
+				// Refresh myFarm so the padlock state survives leaving the farm.
+				// Resolve a non-empty fallback first: the client copies whatever
+				// name comes back into its cached farm name, so passing "" here
+				// would blank the HUD exactly like the old 725 echo did.
+				TlCharacter self = Current(db, session);
+				Send(stream, link, FarmInfo(farmUnique, FarmNameOf(farmUnique, self != null ? self.Nickname : "")));
+				TlLog.Info("farm public mode farm=" + farmUnique + " public=" + (isPublic ? 1 : 0) + " pwlen=" + password.Length);
+				return;
+			}
+			if (sub == 724)
+			{
+				TlLog.Info("FARMREQ(513) 724 rem=" + reader.Remaining + " hex=" + reader.PeekHex(64));
+				// 724 -> 725. "Create / toggle talking farm".
+				// Request : U32 farmUnique + U8 public + U8 talking + U16 maxUsers + String title
+				// Reply   : bare opcode 725, U32 result + U8 talking + String name
+				// Client wrapper 0x59EF40: result == 0 runs the success UI, result == 0xC0
+				// shows FAILED_FARM_CHANGE_FARM_TALKING, any other value is ignored.
+				int farmUnique = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : 0, session);
+				int publicFlag = reader.Remaining >= 1 ? reader.U8() : 1;
+				int talkingFlag = reader.Remaining >= 1 ? reader.U8() : 1;
+				int talkMax = reader.Remaining >= 2 ? reader.U16() : FarmMaxPlayers;
+				string title = reader.Remaining >= 4 ? reader.String() : "";
+				if (talkMax < 2 || talkMax > FarmMaxPlayers)
+				{
+					talkMax = FarmMaxPlayers;
+				}
+				if (title.Length > 0)
+				{
+					SetFarmNameOf(farmUnique, title);
+				}
+				else
+				{
+					// The client caches whatever name comes back in 725 and overwrites
+					// its own farm name with it, so echoing an empty string wipes the
+					// name in the HUD ("建立聊天农场后农场名称直接被净空").
+					TlCharacter talker = Current(db, session);
+					title = FarmNameOf(farmUnique, talker != null ? talker.Nickname : "");
+				}
+				SetFarmPublicOf(farmUnique, publicFlag != 0);
+				SetFarmTalkingOf(farmUnique, talkingFlag != 0);
+				SetFarmMaxOf(farmUnique, talkMax);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE).U32(0).Bool(talkingFlag != 0).String(title).Payload());
+				// Push the authoritative farm struct right after 725. The 725
+				// wrapper only patches the cached name; capacity, public flag and
+				// rental period all live in myFarm, and the in-farm HUD header
+				// ("名前 / 人数") reads it from there.
+				Send(stream, link, FarmInfo(farmUnique, title));
+				TlLog.Info("farm talking farm=" + farmUnique + " public=" + publicFlag + " talking=" + talkingFlag + " max=" + talkMax + " title='" + title + "'");
+				return;
+			}
+			if (sub == (int)TlAgentPacket.UNK_549)
+			{
+				// 549 = ROOM_PLAYER_SELECT_TEAM_REQ, body is a single byte (team id).
+				// Reply 550 = U8(index) + U8(team), broadcast to the whole room so every
+				// client's team panel updates. 551 = already-ready rejection, no body.
+				if (reader.Remaining < 1)
+				{
+					TlLog.Info("room select team truncated");
+					return;
+				}
+				int team = reader.U8();
+				int index = session.GameIndex ?? 0;
+				int roomId = session.RoomId;
+				bool alreadyReady = false;
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (roomId > 0 && Rooms.TryGetValue(roomId, out room))
+					{
+						foreach (Seat seat in room.Seats)
+						{
+							if (seat.Index == index)
+							{
+								alreadyReady = seat.Ready;
+								if (!alreadyReady)
+								{
+									seat.Team = team;
+								}
+								break;
+							}
+						}
+					}
+				}
+				if (alreadyReady)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.ROOM_PLAYER_SELECT_TEAM_FAILED_ALREADY_READY).Payload());
+					TlLog.Info("room select team denied ready index " + index);
+					return;
+				}
+				byte[] teamNote = new TlWriter((int)TlAgentPacket.ROOM_PLAYER_SELECT_TEAM).U8(index).U8(team).Payload();
+				List<int> teamUsers = RoomUsers(roomId);
+				if (teamUsers.Count == 0)
+				{
+					Send(stream, link, teamNote);
+				}
+				else
+				{
+					SendRoomNotes(NotesFor(teamUsers, teamNote));
+				}
+				TlLog.Info("room select team index " + index + " team " + team + " -> " + (teamUsers.Count == 0 ? 1 : teamUsers.Count));
+				return;
+			}
+			TlLog.Info("room sub " + sub + " bytes=" + reader.Remaining);
+		}
+
+		// ------------------------------------------------------------------
+		// Farm profile state.
+		//
+		// There is no farm table in talesland_db, and the client keeps its own
+		// copy of the farm name / public flag / talking flag (it caches the name
+		// at [esi+0xa8e4] and the public flag at [esi+0xa92c]).  Those values are
+		// only refreshed when the server echoes them back, so the rename (720),
+		// password (722) and talking-farm (724) commands are useless unless the
+		// server remembers them.  The state is mirrored to farmstate.ini next to
+		// AgentServer.exe so a rename survives a restart.
+		// ------------------------------------------------------------------
+		private static readonly Dictionary<int, string> FarmNames = new Dictionary<int, string>();
+		private static readonly Dictionary<int, bool> FarmPublicFlags = new Dictionary<int, bool>();
+		private static readonly Dictionary<int, bool> FarmTalkingFlags = new Dictionary<int, bool>();
+		private static readonly Dictionary<int, int> FarmMaxUsers = new Dictionary<int, int>();
+		private static readonly object FarmStateLock = new object();
+		private static bool _farmStateLoaded;
+		private static string _farmStatePath;
+
+		private static string FarmStatePath
+		{
+			get
+			{
+				if (_farmStatePath == null)
+				{
+					_farmStatePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "farmstate.ini");
+				}
+				return _farmStatePath;
+			}
+		}
+
+		private static void EnsureFarmState()
+		{
+			if (_farmStateLoaded)
+			{
+				return;
+			}
+			lock (FarmStateLock)
+			{
+				if (_farmStateLoaded)
+				{
+					return;
+				}
+				_farmStateLoaded = true;
+				try
+				{
+					string path = FarmStatePath;
+					if (!File.Exists(path))
+					{
+						return;
+					}
+					foreach (string line in File.ReadAllLines(path))
+					{
+						string s = line.Trim();
+						if (s.Length == 0 || s[0] == '#' || s[0] == ';')
+						{
+							continue;
+						}
+						int eq = s.IndexOf('=');
+						if (eq <= 0)
+						{
+							continue;
+						}
+						int id;
+						if (!int.TryParse(s.Substring(0, eq).Trim(), out id))
+						{
+							continue;
+						}
+						string[] f = s.Substring(eq + 1).Split('|');
+						FarmNames[id] = UnescapeFarmText(f[0]);
+						FarmPublicFlags[id] = f.Length < 2 || f[1] != "0";
+						FarmTalkingFlags[id] = f.Length >= 3 && f[2] == "1";
+						int maxUsers;
+						if (f.Length >= 4 && int.TryParse(f[3], out maxUsers))
+						{
+							FarmMaxUsers[id] = maxUsers;
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Info("farm state load failed: " + ex.Message);
+				}
+			}
+		}
+
+		private static void SaveFarmState()
+		{
+			try
+			{
+				List<string> lines = new List<string>();
+				lines.Add("# TalesLand farm profile state, id=name|public|talking");
+				lock (FarmStateLock)
+				{
+					List<int> ids = new List<int>(FarmNames.Keys);
+					ids.Sort();
+					foreach (int id in ids)
+					{
+						string nm;
+						if (!FarmNames.TryGetValue(id, out nm))
+						{
+							nm = "";
+						}
+						bool pub;
+						if (!FarmPublicFlags.TryGetValue(id, out pub))
+						{
+							pub = true;
+						}
+						bool talk;
+						if (!FarmTalkingFlags.TryGetValue(id, out talk))
+						{
+							talk = false;
+						}
+						int maxUsers;
+						if (!FarmMaxUsers.TryGetValue(id, out maxUsers))
+						{
+							maxUsers = FarmMaxPlayers;
+						}
+						lines.Add(id + "=" + EscapeFarmText(nm) + "|" + (pub ? "1" : "0") + "|" + (talk ? "1" : "0") + "|" + maxUsers);
+					}
+				}
+				File.WriteAllLines(FarmStatePath, lines.ToArray());
+			}
+			catch (Exception ex)
+			{
+				TlLog.Info("farm state save failed: " + ex.Message);
+			}
+		}
+
+		private static string EscapeFarmText(string s)
+		{
+			if (string.IsNullOrEmpty(s))
+			{
+				return "";
+			}
+			return s.Replace("%", "%25").Replace("|", "%7C").Replace("\r", "").Replace("\n", " ");
+		}
+
+		private static string UnescapeFarmText(string s)
+		{
+			if (string.IsNullOrEmpty(s))
+			{
+				return "";
+			}
+			return s.Replace("%7C", "|").Replace("%25", "%");
+		}
+
+		private static string FarmNameOf(int unique, string fallback)
+		{
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				string nm;
+				if (FarmNames.TryGetValue(unique, out nm) && !string.IsNullOrEmpty(nm))
+				{
+					return nm;
+				}
+			}
+			return fallback;
+		}
+
+		private static void SetFarmNameOf(int unique, string name)
+		{
+			if (unique <= 0 || string.IsNullOrEmpty(name))
+			{
+				return;
+			}
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				FarmNames[unique] = name;
+			}
+			SaveFarmState();
+		}
+
+		private static bool FarmPublicOf(int unique)
+		{
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				bool v;
+				if (FarmPublicFlags.TryGetValue(unique, out v))
+				{
+					return v;
+				}
+			}
+			return true;
+		}
+
+		private static void SetFarmPublicOf(int unique, bool isPublic)
+		{
+			if (unique <= 0)
+			{
+				return;
+			}
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				FarmPublicFlags[unique] = isPublic;
+			}
+			SaveFarmState();
+		}
+
+		private static bool FarmTalkingOf(int unique)
+		{
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				bool v;
+				if (FarmTalkingFlags.TryGetValue(unique, out v))
+				{
+					return v;
+				}
+			}
+			return false;
+		}
+
+		private static void SetFarmTalkingOf(int unique, bool talking)
+		{
+			if (unique <= 0)
+			{
+				return;
+			}
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				FarmTalkingFlags[unique] = talking;
+			}
+			SaveFarmState();
+		}
+
+		private static int FarmMaxOf(int unique)
+		{
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				int v;
+				if (FarmMaxUsers.TryGetValue(unique, out v) && v >= 2 && v <= FarmMaxPlayers)
+				{
+					return v;
+				}
+			}
+			return FarmMaxPlayers;
+		}
+
+		private static void SetFarmMaxOf(int unique, int max)
+		{
+			if (unique <= 0 || max < 2 || max > FarmMaxPlayers)
+			{
+				return;
+			}
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				FarmMaxUsers[unique] = max;
+			}
+			SaveFarmState();
+		}
+
+		private static byte[] FarmInfo(int unique, string name)
+		{
+			return FarmInfo(unique, name, false);
+		}
+
+		private static byte[] FarmInfo(int unique, string name, bool silent)
+		{
+			// 334 sub = 18. Client parse site 0x950A71:
+			//   U32 result          -- must be 0, otherwise it reads one more U32
+			//                          and reports a failure instead of the farm
+			//   Farm struct         -- deserialized by 0x919970
+			//   U8 flag             -- 0 = also fire the "my farm changed" notify
+			//                          (vtable +0x5F8), non-zero = silent
+			// The reply used to carry sub 24, which the client dispatches to a
+			// completely different handler (idx 9 -> 0x95109E), so myFarm was
+			// never populated no matter how many times we sent it.
+			TlWriter body = TlWriter.Bare(80);
+			body.U32(0);
+			WriteFarm(body, unique, name);
+			body.Bool(silent);
+			return FarmWrap(FarmMyFarmInfoAck, body.Payload());
+		}
+
+		// Several farm commands carry a farmUnique field in which the client
+		// writes 0 to mean "my own farm". Feeding that 0 into the Farm struct
+		// makes farmUniqueNum zero, which blanks the farm name and makes the
+		// HUD capacity read "1/0" -- the right-hand number is a lookup on the
+		// farm id (0x7F61F8 -> [esi+0x38] -> ... -> 0x75F930 over the global
+		// farm-room table), and farm 0 is not in it. Always resolve to a real id.
+		private static int ResolveFarmId(int sent, Session session)
+		{
+			if (sent > 0)
+			{
+				return sent;
+			}
+			return session != null ? (session.AccountId ?? 0) : 0;
+		}
+
+		// ---- friends ----------------------------------------------------
+		// friendstate.ini keeps both halves of the relation:
+		//     A:<usernum>=<nick>,<nick>   accepted friends
+		//     P:<usernum>=<nick>,<nick>   inbound requests waiting for me
+		// A bare "<usernum>=..." line is still read as the accepted list so
+		// files written by the previous build keep working.
+		private static readonly object FriendLock = new object();
+		private static Dictionary<int, List<string>> FriendList;
+		private static Dictionary<int, List<string>> PendingList;
+
+		private static void EnsureFriendState()
+		{
+			if (FriendList != null)
+			{
+				return;
+			}
+			lock (FriendLock)
+			{
+				if (FriendList != null)
+				{
+					return;
+				}
+				Dictionary<int, List<string>> accepted = new Dictionary<int, List<string>>();
+				Dictionary<int, List<string>> pending = new Dictionary<int, List<string>>();
+				try
+				{
+					if (File.Exists("friendstate.ini"))
+					{
+						foreach (string raw in File.ReadAllLines("friendstate.ini"))
+						{
+							string line = raw.Trim();
+							if (line.Length == 0 || line[0] == '#')
+							{
+								continue;
+							}
+							int eq = line.IndexOf('=');
+							if (eq <= 0)
+							{
+								continue;
+							}
+							string keyText = line.Substring(0, eq).Trim();
+							bool isPending = keyText.StartsWith("P:", StringComparison.Ordinal);
+							if (isPending)
+							{
+								keyText = keyText.Substring(2);
+							}
+							else if (keyText.StartsWith("A:", StringComparison.Ordinal))
+							{
+								keyText = keyText.Substring(2);
+							}
+							int key;
+							if (!int.TryParse(keyText, out key))
+							{
+								continue;
+							}
+							List<string> names = new List<string>();
+							foreach (string part in line.Substring(eq + 1).Split(','))
+							{
+								string nick = part.Trim();
+								if (nick.Length > 0 && !names.Contains(nick))
+								{
+									names.Add(nick);
+								}
+							}
+							(isPending ? pending : accepted)[key] = names;
+						}
+					}
+				}
+				catch (Exception)
+				{
+				}
+				FriendList = accepted;
+				PendingList = pending;
+			}
+		}
+
+		private static void SaveFriendState()
+		{
+			try
+			{
+				List<string> lines = new List<string>();
+				lines.Add("# TalesLand friends. A:<usernum>=accepted  P:<usernum>=waiting");
+				lock (FriendLock)
+				{
+					foreach (KeyValuePair<int, List<string>> kv in FriendList)
+					{
+						if (kv.Value.Count > 0)
+						{
+							lines.Add("A:" + kv.Key + "=" + string.Join(",", kv.Value.ToArray()));
+						}
+					}
+					foreach (KeyValuePair<int, List<string>> kv in PendingList)
+					{
+						if (kv.Value.Count > 0)
+						{
+							lines.Add("P:" + kv.Key + "=" + string.Join(",", kv.Value.ToArray()));
+						}
+					}
+				}
+				File.WriteAllLines("friendstate.ini", lines.ToArray());
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("friend save failed " + ex.Message);
+			}
+		}
+
+		private static List<string> ListOf(Dictionary<int, List<string>> map, int userNum)
+		{
+			EnsureFriendState();
+			lock (FriendLock)
+			{
+				List<string> names;
+				if (map.TryGetValue(userNum, out names))
+				{
+					return new List<string>(names);
+				}
+			}
+			return new List<string>();
+		}
+
+		private static void AddTo(Dictionary<int, List<string>> map, int userNum, string nickname)
+		{
+			EnsureFriendState();
+			lock (FriendLock)
+			{
+				List<string> names;
+				if (!map.TryGetValue(userNum, out names))
+				{
+					names = new List<string>();
+					map[userNum] = names;
+				}
+				if (!names.Contains(nickname))
+				{
+					names.Add(nickname);
+				}
+			}
+			SaveFriendState();
+		}
+
+		private static void RemoveFrom(Dictionary<int, List<string>> map, int userNum, string nickname)
+		{
+			EnsureFriendState();
+			lock (FriendLock)
+			{
+				List<string> names;
+				if (map.TryGetValue(userNum, out names))
+				{
+					names.Remove(nickname);
+				}
+			}
+			SaveFriendState();
+		}
+
+		private static List<string> FriendsOf(int userNum)
+		{
+			EnsureFriendState();
+			return ListOf(FriendList, userNum);
+		}
+
+		private static List<string> PendingOf(int userNum)
+		{
+			// Kept for the sub 29 log line only. Nothing is ever queued, so a
+			// stale "P:" line in friendstate.ini cannot resurrect the login
+			// popup.
+			return new List<string>();
+		}
+
+		private static void AddFriendOf(int userNum, string nickname)
+		{
+			EnsureFriendState();
+			AddTo(FriendList, userNum, nickname);
+		}
+
+		private static void RemoveFriendOf(int userNum, string nickname)
+		{
+			EnsureFriendState();
+			RemoveFrom(FriendList, userNum, nickname);
+		}
+
+		private static void AddPendingOf(int userNum, string nickname, string message)
+		{
+			// Requests are no longer queued: sub 2 makes the friendship mutual
+			// and pushes sub 3 to the other client immediately. A queue here
+			// only produced stale rows that the client re-announced on every
+			// login (and which could never be accepted, because sub 30 only
+			// carries a name, not a request id).
+			if (nickname != null && nickname.Length > 0)
+			{
+				TlLog.Info("community pending skipped for " + userNum + " '" + nickname + "'");
+			}
+		}
+
+		private static void RemovePendingOf(int userNum, string nickname)
+		{
+			EnsureFriendState();
+			RemoveFrom(PendingList, userNum, nickname);
+		}
+
+		/// <summary>
+		/// One row of GET_FRIEND_LIST_ACCEPTED_ACK, field for field from
+		/// GetAcceptedFriendList_7406: i16+Big5 nickname, i16 0, i32 farmUnique,
+		/// i64 expire, u8 notBlocked, i16 group, i64 lastLogout, u32+Big5 memo,
+		/// i16 friendType, i16 0, u8 blocked, u8 0, i64 0.
+		/// </summary>
+		private static List<byte[]> FriendRows(TlDb db, int me)
+		{
+			List<byte[]> rows = new List<byte[]>();
+			if (me <= 0)
+			{
+				return rows;
+			}
+			foreach (string nick in FriendsOf(me))
+			{
+				TlCharacter other = db != null ? db.FindByNickname(nick) : null;
+				int farmUnique = other != null ? other.Id : 0;
+				TlWriter row = TlWriter.Bare(96);
+				row.Ansi(nick);
+				row.U16(0);
+				row.U32(farmUnique);
+				row.U64(FarmPeriodEnd);
+				row.Bool(true);      // notBlocked
+				row.U16(0);          // group
+				row.U64(0);          // lastLogout
+				row.Ansi("");        // memo
+				row.U16(0);          // friendType
+				row.U16(0);
+				row.Bool(false);     // blocked
+				row.U8(0);
+				row.U64(0);
+				rows.Add(row.Payload());
+			}
+			return rows;
+		}
+
+		/// <summary>
+		/// Community strings are length-prefixed, but the prefix width differs
+		/// between the request and response directions in the original server
+		/// (requests read i16 + Big5, responses write i32 + ANSI). Accept both so
+		/// a nickname never comes back as mojibake.
+		/// </summary>
+		private static string ReadCommunityName(TlReader reader)
+		{
+			int save = reader.Position;
+			try
+			{
+				int n = reader.U16();
+				if (n > 0 && n <= 40 && n <= reader.Remaining)
+				{
+					byte[] raw = reader.Bytes(n);
+					string s = Big5.GetString(raw).Trim();
+					if (s.Length > 0 && IsPrintableName(s))
+					{
+						return s;
+					}
+				}
+			}
+			catch (EndOfStreamException)
+			{
+			}
+			reader.Position = save;
+			try
+			{
+				return reader.String();
+			}
+			catch (EndOfStreamException)
+			{
+				return "";
+			}
+		}
+
+		private static bool IsPrintableName(string s)
+		{
+			foreach (char c in s)
+			{
+				if (c < 0x20)
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private static readonly System.Text.Encoding Big5 =
+			System.Text.Encoding.GetEncoding(950);
+
+		private static void WriteFarm(TlWriter w, int unique, string name)
+		{
+			// Field order verified against the client's own deserializer at
+			// 0x919970: U32,U32,U32,U32,String,String,U64,U64,U8,U8,U32,U32.
+			// The matching copy constructor 0x59A510 copies the same offsets, so
+			// the struct is 0x64 bytes:
+			//   +0x00 = farmUniqueNum   (0x95D75B compares it with the packet)
+			//   +0x10 = farm name       (std::string, read by 0x919560)
+			//   +0x2C = notice / memo
+			//   +0x48 = rental period start (FILETIME)
+			//   +0x50 = rental period end   (FILETIME) <- 0x804302 formats THIS one
+			//   +0x58 = public flag     (0x95D81F compares it with the new mode)
+			// The public flag MUST carry the real value: sending false makes every
+			// farm render with the padlock, which is why locked-looking farms could
+			// still be entered (53 said public, the struct said locked).
+			//
+			// The two U64s used to be 0. A zero expiry makes the client treat the
+			// farm as a lapsed rental: the park-clown dialog shows MSG_NO_KEEP_FARM
+			// and swaps its join button for the "buy farm point" branch, which
+			// loads gui\farm\FarmTicketBuy.gui -- absent from every package of this
+			// build. Always send a live period.
+			//
+			// ------------------------------------------------------------------
+			// v31: the deadline is "now + 30 days" (hot, farmdays=N).
+			//
+			// MyFarmJoin (client 0x805720) reads [farmManager+0xA920] -- which is
+			// farm struct +0x48, i.e. the FIRST u64 on the wire -- and compares it
+			// with "now" as a signed 64-bit value; only `jg` reaches
+			// requestFarmJoinRoom (0x935FC0, the function that actually sends
+			// farm op 0). The same value is what 0x805A0E (MyFarmJoin),
+			// 0x85837E (farm window) and 0x6E42B2 (shared helper) subtract from
+			// "now" before popping MSG_FARM_EXPIRED_PERIOD.
+			//
+			// v25..v30 put FarmPeriodStart (2026-01-01, already past) there, so
+			// that check could never pass and the park-clown "my farm" button
+			// never emitted op 0. v31 fills BOTH u64s with now+N days, which is
+			// a live period no matter which of the two the client reads.
+			//
+			//   farmu64=now    -> both u64 = now + farmdays, unix ms  (default, v31)
+			//   farmu64=start  -> 2026-01-01 + 2099-12-31 FILETIME (16:59 behaviour)
+			//   farmu64=end    -> both u64 = 2099-12-31 FILETIME   (old experiment)
+			//   farmu64=ft     -> both u64 = now + farmdays, FILETIME (fallback)
+			//
+			// Flip it in friendopt.ini; no restart needed.
+			string u64Mode = FriendOpt("farmu64", "now").Trim().ToLowerInvariant();
+			ulong periodA;
+			ulong periodB;
+			if (u64Mode == "start")
+			{
+				periodA = FarmPeriodStart;
+				periodB = FarmPeriodEnd;
+			}
+			else if (u64Mode == "end")
+			{
+				periodA = FarmPeriodEnd;
+				periodB = FarmPeriodEnd;
+			}
+			else if (u64Mode == "ft")
+			{
+				periodA = (ulong)DateTime.UtcNow.AddDays(FarmDays()).ToFileTimeUtc();
+				periodB = periodA;
+			}
+			else
+			{
+				periodA = FarmDeadlineUnixMs();
+				periodB = periodA;
+			}
+			string farmName = FarmNameOf(unique, name);
+			bool isPublic = FarmPublicOf(unique);
+			TlLog.Info("farm period mode=" + u64Mode
+				+ " farm=" + unique
+				+ " a=" + periodA + " b=" + periodB
+				+ " days=" + FarmDays());
+			w.U32(unique).U32(0).U32(0).U32(FarmMapType)
+			 .String(farmName).String("")
+			 .U64(periodA).U64(periodB)
+			 .Bool(isPublic).Bool(false).U32(0).U32(0);
+		}
+
+		// 334 sub = 16, the chat-farm / my-farm list, parsed at 0x94FDED.
+		//
+		// Header:
+		//   0x94FE01 u32 -> mode      (0..3, jump table 0x9530CC)
+		//   0x94FE10 u32 -> A
+		//   0x94FE1F u32 -> B
+		// mode 0 (0x94FE49) continues with:
+		//   0x94FE5F u32 -> count
+		//   0x94FE6E u32 -> C
+		// then `count` rows of 0x90 bytes, read in exactly this wire order:
+		//   0x94FEBF u32   +0x20
+		//   0x94FED1 u32   +0x24
+		//   0x94FEDE STR   +0x00
+		//   0x94FEF2 u8    +0x28
+		//   0x94FF04 u8    +0x29
+		//   0x94FF11 BOOL  +0x2A
+		//   0x94FF20 BOOL  +0x2B
+		//   0x94FF2F BOOL  +0x2C
+		//   0x94FF3E BOOL  +0x2D
+		//   0x94FF52 u8    +0x2E
+		//   0x94FF64 u8    +0x2F
+		//   0x94FF76 u8    +0x30
+		//   0x94FF88 u32   +0x34
+		//   0x94FF9A u32   +0x38
+		//   0x94FFA7 STR   +0x64
+		//   0x94FFB4 0x9314C0 sub-block -> +0x40, itself u8 / u8 / u8 / STR
+		//   0x94FFC5 u32   nested count
+		//   nested x (u8, BOOL, STR)
+		//   0x950040 BOOL  +0x3C
+		private static byte[] FarmListRow(int farmUnique, TlDb db, Session session)
+		{
+			string farmName = FarmNameOf(farmUnique, NicknameOf(db, session.AccountId ?? 0));
+			string owner = NicknameOf(db, session.AccountId ?? 0);
+			int max = FarmMaxOf(farmUnique);
+			TlWriter w = TlWriter.Bare(256);
+			w.U32(0);                                   // mode 0
+			w.U32(1);                                   // A  total rows
+			w.U32(0);                                   // B
+			w.U32(1);                                   // count
+			w.U32(0);                                   // C
+			w.U32((uint)farmUnique);                    // +0x20
+			w.U32(0);                                   // +0x24
+			w.String(farmName);                         // +0x00
+			w.U8(FarmPublicOf(farmUnique) ? 1 : 0);     // +0x28
+			w.U8(FarmTalkingOf(farmUnique) ? 1 : 0);    // +0x29
+			w.U8(0).U8(0).U8(0).U8(0);                  // +0x2A..+0x2D
+			w.U8(0).U8(0).U8(0);                        // +0x2E..+0x30
+			w.U32((uint)max);                           // +0x34 capacity
+			w.U32(1);                                   // +0x38 occupants
+			w.String(owner);                            // +0x64
+			w.U8(0).U8(0).U8(0);                        // 0x9314C0 block
+			w.String("");                               //   notice
+			w.U32(0);                                   // nested count
+			w.U8(0);                                    // +0x3C
+			return w.Payload();
+		}
+
+		private static byte[] FarmWrap(int farmOp, byte[] fields)
+		{
+			TlWriter w = new TlWriter((int)TlAgentPacket.FARM_ENVELOPE_ACK);
+			TlWriter op = TlWriter.Bare(4);
+			TlOpcode.Write(op, farmOp);
+			w.Bytes(op.Payload());
+			if (fields != null && fields.Length > 0)
+			{
+				w.Bytes(fields);
+			}
+			return w.Payload();
+		}
+
+		private static int SendLicenseClears(NetworkStream stream, TlLink link, TlDb db, int userNum, int type)
+		{
+			List<KeyValuePair<int, int>> cleared = db.LicenseClears(userNum, type);
+			TlWriter info = new TlWriter((int)TlAgentPacket.LICENSE_GET_LICENSE_MISSION_INFO_ACK).U32(0).U32((uint)type).U32(cleared.Count);
+			foreach (KeyValuePair<int, int> row in cleared)
+			{
+				info.U32(row.Key).U32(row.Value);
+			}
+			Send(stream, link, info.Payload());
+			return cleared.Count;
+		}
+
+		private static void WriteRoomGear(TlWriter w, TlCharacter me)
+		{
+			List<KeyValuePair<int, List<KeyValuePair<int, int>>>> attrs = me != null && Database != null
+				? Database.UserItemAttrs(me.Id)
+				: new List<KeyValuePair<int, List<KeyValuePair<int, int>>>>();
+			HashSet<int> withAttr = new HashSet<int>();
+			foreach (KeyValuePair<int, List<KeyValuePair<int, int>>> item in attrs)
+			{
+				withAttr.Add(item.Key);
+			}
+			List<TlItem> gear = new List<TlItem>();
+			if (me != null && me.Items != null)
+			{
+				foreach (TlItem it in me.Items)
+				{
+					bool functional = it.FdPosition > 100 && it.FdPosition != 106;
+					if (functional && (it.Equipped || withAttr.Contains(it.ItemNum)))
+					{
+						gear.Add(it);
+					}
+				}
+			}
+			w.U32(gear.Count);
+			foreach (TlItem it in gear)
+			{
+				w.U16(0).U16(it.FdPosition).U16(it.FdItemKind).U32(it.ItemNum);
+				w.U64(0).U32(2).U8(0).U8(0).U8(0).U8(0).U8(0).U8(1);
+			}
+			w.U32(attrs.Count);
+			int attrCount = 0;
+			foreach (KeyValuePair<int, List<KeyValuePair<int, int>>> item in attrs)
+			{
+				w.U32(item.Key).U32(item.Value.Count);
+				foreach (KeyValuePair<int, int> row in item.Value)
+				{
+					w.U16(row.Key).U32(row.Value);
+					attrCount++;
+				}
+			}
+			TlLog.Info("room gear items " + gear.Count + " attrs " + attrCount);
+		}
+
+		private static byte[] EnterMadeRoom(int gameKind, int maxUsers, int roomId, int map, string title, bool team, bool tread, bool item, int myIndex)
+		{
+			TlWriter w = new TlWriter((int)TlAgentPacket.ENTER_ROOM_ACK);
+			w.U32(0).U8(gameKind).U32(0).String(title).U8(maxUsers).String("").U32(0).U32(roomId).U8(myIndex).U16(map).U32(0);
+			w.Bool(team).Bool(tread).Bool(item).U32(0).U32(0);
+			return w.Payload();
+		}
+
+		private static byte[] EnterChannelRoom(int gameKind, int maxUsers, int roomId, int map, string name)
+		{
+			TlWriter w = new TlWriter((int)TlAgentPacket.ENTER_ROOM_ACK);
+			w.U32(0).U8(gameKind).U32(0).String(name).U8(maxUsers).String("").U32(0).U32(roomId).U8(0).U16(map).U32(0);
+			w.Bool(false).Bool(false).Bool(false).U32(0).U32(0);
+			return w.Payload();
+		}
+
+		private static byte[] EnterFarmRoom(int roomId, int farmUnique, string name, TlCharacter me, int myIndex)
+		{
+			// roomId goes into the room-id field, farmUnique into the WriteFarm block.
+			// The client compares farmUnique against its own farm number (its account id)
+			// to decide whether the farm menus are usable, so these two must not be mixed.
+			TlWriter w = new TlWriter((int)TlAgentPacket.ENTER_ROOM_ACK);
+			// The U8 right after the room name is the room capacity the HUD prints as
+			// "users/max". It used to be the hard-coded 20 even when the player had
+			// created a talking farm with a different size, so honour the stored value.
+			w.U32(0).U8(53).U32(0).String(name).U8(FarmMaxOf(farmUnique)).String("").U32(0).U32(roomId).U8(myIndex).U16(0).U32(0);
+			w.Bool(false).Bool(false).Bool(false).U32(0).U32(0);
+			WriteFarm(w, farmUnique, name);
+			w.U8(0).U8(0).U8(0).String("");
+			return w.Payload();
+		}
+
+		private static byte[] NewRoomUser(int farmId, string name, TlCharacter me, int slot, byte[] udp)
+		{
+			byte[] look = me != null ? Appearance(me) : new byte[34];
+			byte[] addr = new byte[48];
+			if (udp != null && udp.Length == 48)
+			{
+				Buffer.BlockCopy(udp, 0, addr, 0, 48);
+			}
+			// Park and the minigame channels try a direct address for 60 seconds before relay.
+			// Pointing every address at the relay makes that first send arrive immediately.
+			byte[] relay = RelayAddress();
+			Buffer.BlockCopy(relay, 0, addr, 0, 16);
+			Buffer.BlockCopy(relay, 0, addr, 16, 16);
+			Buffer.BlockCopy(relay, 0, addr, 32, 16);
+			TlWriter w = new TlWriter((int)TlAgentPacket.NEW_ROOM_USER_ACK);
+			w.U32(farmId).U8(slot).Bytes(addr).String(name).String("").U8(0).Bool(false).Bytes(look);
+			// The dword after the appearance is the exp the room rank icon turns into a mark.
+			int exp = me != null ? me.Experience : 0;
+			w.U32(exp).U8(0).U8(0).U8(0).U32(0).Zeros(8).Zeros(88).U8(0);
+			WriteRoomGear(w, me);
+			WriteFarm(w, farmId, name);
+			w.Bool(false);
+			return w.Payload();
+		}
+
+		private static ulong ItemDeadline(Session session, int days)
+		{
+			ulong anchor = session.ClockAnchor != 0 ? session.ClockAnchor : (ulong)DateTime.UtcNow.ToFileTimeUtc();
+			int span = days > 0 ? days : StarterLeaseDays;
+			return anchor + (ulong)span * 86400000UL;
+		}
+
+		// ---- client clock --------------------------------------------------
+		// The client prints every timestamp with the machine's own localtime and
+		// shows value 0 as 1970年01月01日 09時00分, which is epoch zero in JST -
+		// so this build is a JST (UTC+9) client and it wants true unix
+		// milliseconds. Sending 0 is what produced every 1970 in the profile;
+		// the fix is to actually fill the fields, not to shift them.
+		//
+		// If a field still looks shifted after that, calibrate it in one place
+		// instead of editing each packet:
+		//     friendopt.ini:  tzoffset=<milliseconds>
+		//   -3600000   -> every displayed time one hour earlier
+		//   +3600000   -> one hour later
+		//   -32400000  -> nine hours earlier
+		private static long TzOffsetMs()
+		{
+			long v;
+			return long.TryParse(FriendOpt("tzoffset", "0"), out v) ? v : 0L;
+		}
+
+		private static long NowUnixMs()
+		{
+			return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + TzOffsetMs();
+		}
+
+		// obj+0xA0, 88 bytes, copied verbatim by 0x921430. The reference
+		// server's GetUserInfo.cs writes this exact run of fields between the
+		// two strings and lastLogout, and the client's own copy constructor
+		// (0x9214C0: u32 at +0x00, 8 dwords at +0x04, u16 at +0x24, a 48-byte
+		// sub-object at +0x28) lines up with it byte for byte:
+		//
+		//   +0x00 i32 couplenum         +0x04 i32 0
+		//   +0x08 i64 createtime        +0x10 i64 0
+		//   +0x18 i64 ringChangedTime   +0x20 i64 -1
+		//   +0x28 i32 coupleLevel       +0x2C i32 -1
+		//   +0x30 i64 0                 +0x38 i32 accumulateExp
+		//   +0x3C i32 0                 +0x40 u8 0 (+3 pad)
+		//   +0x44 i32 emblemCount       +0x48 i64 0
+		//   +0x50 i64 guildNum
+		//   ------------------------------------------------------------
+		//   0x58 = 88 bytes exactly.
+		//
+		// It used to be 88 zero bytes, which is why the couple / guild rows in
+		// the profile were blank and any date carried by this block read 1970.
+		private static void WriteGameInfo(TlWriter w, long nowMs, bool sentinel)
+		{
+			// v26: `sentinel` is what crashed the farm-owner card. With the real
+			// timestamps in place (v22) the tail of this block became
+			//     ... now | 0 | now | FF FF FF FF FF FF FF FF
+			// and the client killed the connection the instant it rendered the
+			// card. The 16:37 build wrote all zeros here and the card opened
+			// fine 2/2 times, so the FF run (+0x20 = ulong.MaxValue, "never
+			// married") is the prime suspect: the window formats that member as
+			// a date and 0xFFFFFFFFFFFFFFFF is year ~60056.
+			// friendopt.ini: cardtime=zero -> sentinel off, timestamps off
+			//                 cardtime=safe -> sentinel off, timestamps on
+			//                 cardtime=full -> both on (the crashing build)
+			ulong now = (ulong)Math.Max(0, nowMs);
+			w.U32(0);                                        // +0x00 couplenum
+			w.U32(0);                                        // +0x04
+			w.U64(now);                                      // +0x08 createtime
+			w.U64(0);                                        // +0x10
+			w.U64(now);                                      // +0x18 ringChangedTime
+			w.U64(sentinel ? ulong.MaxValue : 0UL);          // +0x20 -1 (never married)
+			w.U32(0);                                        // +0x28 coupleLevel
+			w.U32(sentinel ? uint.MaxValue : 0u);            // +0x2C -1
+			w.U64(0);                                        // +0x30
+			w.U32(0);                                        // +0x38 accumulateExp
+			w.U32(0);                                        // +0x3C
+			w.U8(0).Zeros(3);                                // +0x40
+			w.U32(0);                                        // +0x44 emblemCount
+			w.U64(0);                                        // +0x48
+			w.U64(0);                                        // +0x50 guildNum
+		}
+
+		private static ulong ItemDeadlineFromExpire(Session session, long expireUnix)
+		{
+			ulong anchor = session.ClockAnchor != 0 ? session.ClockAnchor : (ulong)DateTime.UtcNow.ToFileTimeUtc();
+			if (expireUnix <= 0)
+			{
+				return anchor + (ulong)StarterLeaseDays * 86400000UL;
+			}
+			DateTime clockAt = session.ClockAtUtc == default(DateTime) ? DateTime.UtcNow : session.ClockAtUtc;
+			long elapsed = new DateTimeOffset(DateTime.SpecifyKind(clockAt, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
+			long remain = expireUnix * 1000L - elapsed;
+			if (remain < 1000L)
+			{
+				remain = 1000L;
+			}
+			return anchor + (ulong)remain;
+		}
+
+		private static ulong GiftDate(DateTime when)
+		{
+			if (when.Year < 1970)
+			{
+				return 0;
+			}
+			DateTime wall = DateTime.SpecifyKind(when, DateTimeKind.Utc);
+			long unixMs = new DateTimeOffset(wall).ToUnixTimeMilliseconds();
+			long shown = unixMs - 32400000L;
+			return shown < 0 ? 0UL : (ulong)shown;
+		}
+
+		private static int FortuneItem(int kind)
+		{
+			if (kind == 2)
+			{
+				return 1868;
+			}
+			if (kind == 3)
+			{
+				return 1870;
+			}
+			return 1866;
+		}
+
+		private static uint FloatBits(int kind)
+		{
+			float value = kind;
+			return BitConverter.ToUInt32(BitConverter.GetBytes(value), 0);
+		}
+
+		private static void SendUserItemAttrs(NetworkStream stream, TlLink link, TlDb db, int userNum)
+		{
+			List<KeyValuePair<int, List<KeyValuePair<int, int>>>> attrs = db.UserItemAttrs(userNum);
+			TlWriter attr = new TlWriter((int)TlAgentPacket.GET_USER_ITEM_ATTR_ACK).U32(0).U32(attrs.Count);
+			int attrCount = 0;
+			foreach (KeyValuePair<int, List<KeyValuePair<int, int>>> item in attrs)
+			{
+				attr.U32(item.Key).U32(item.Value.Count);
+				foreach (KeyValuePair<int, int> row in item.Value)
+				{
+					attr.U16(row.Key).U32(row.Value);
+					attrCount++;
+				}
+			}
+			attr.U32(0);
+			Send(stream, link, attr.Payload());
+			TlLog.Info("item attr items " + attrs.Count + " attrs " + attrCount);
+		}
+
+		private static byte[] ItemRecord(int opcode, TlCatalogueItem desc, int itemNum, ulong deadline, bool worn, int character = -1)
+		{
+			int position = desc != null ? desc.FdPosition : 0;
+			bool functional = position > 100 && position != 106;
+			int shown = functional ? 0 : (character >= 0 ? character : (desc != null ? desc.FdCharacter : 0));
+			TlWriter w = new TlWriter(opcode);
+			w.U16(shown).U16(position).U16(0).U32(itemNum);
+			w.U64(deadline).U32(2).U8(0).U8(0).U8(0).U8(0).U8(0).U8(functional || worn ? 1 : 0);
+			return w.Payload();
+		}
+
+		private static byte[] CapsuleStock(TlDb db, int machine)
+		{
+			List<TlCapsulePrize> prizes = db.CapsulePrizes(machine);
+			TlWriter list = new TlWriter(466).U32(machine).U32(prizes.Count);
+			foreach (TlCapsulePrize prize in prizes)
+			{
+				int stock = prize.Count > 0 ? prize.Count : 0;
+				int max = prize.Max > stock ? prize.Max : (stock > 0 ? stock : 1);
+				list.U32(prize.Index).U32(prize.ItemNum).U32(stock).U32(max);
+			}
+			return list.Payload();
+		}
+
+		private static byte[] ActiveFuncItems(TlDb db, Session session)
+		{
+			TlCharacter me = Current(db, session);
+			List<TlItem> items = me != null ? me.Items : new List<TlItem>();
+			HashSet<int> withAttr = new HashSet<int>();
+			if (me != null)
+			{
+				foreach (KeyValuePair<int, List<KeyValuePair<int, int>>> item in db.UserItemAttrs(me.Id))
+				{
+					withAttr.Add(item.Key);
+				}
+			}
+			TlWriter w = new TlWriter((int)TlAgentPacket.GET_ACTIVE_FUNC_ITEM_ACK__77).U32(0).U32(items.Count);
+			List<int> applied = new List<int>();
+			foreach (TlItem it in items)
+			{
+				bool functional = it.FdPosition > 100 && it.FdPosition != 106;
+				bool apply = functional && (it.Equipped || withAttr.Contains(it.ItemNum));
+				int shown = functional ? 0 : it.FdCharacter;
+				if (apply)
+				{
+					applied.Add(it.ItemNum);
+				}
+				w.U16(shown).U16(it.FdPosition).U16(it.FdItemKind).U32(it.ItemNum);
+				w.U64(ItemDeadlineFromExpire(session, it.ExpireUnix)).U32(2).U8(0).U8(0).U8(0).U8(0).U8(0).U8(apply ? 1 : 0);
+			}
+			TlLog.Info("active func items " + items.Count + " applied " + string.Join(",", applied.ConvertAll(n => n.ToString()).ToArray()));
+			return w.Payload();
+		}
+
+		private static byte[] ItemList(Session session, int avatarKind, List<TlItem> items)
+		{
+			TlWriter w = new TlWriter((int)TlAgentPacket.GET_ITEM_LIST_ACK).U16(avatarKind).U32(0).U16(items.Count);
+			foreach (TlItem it in items)
+			{
+				bool functional = it.FdPosition > 100 && it.FdPosition != 106;
+				int shown = functional ? 0 : (it.FdCharacter == 0 && avatarKind > 0 ? avatarKind : it.FdCharacter);
+				w.U16(shown).U16(it.FdPosition).U16(0).U32(it.ItemNum);
+				w.U64(ItemDeadlineFromExpire(session, it.ExpireUnix)).U32(2).U8(0).U8(0).U8(0).U8(0).U8(0).U8(functional || it.Equipped ? 1 : 0);
+			}
+			return w.Payload();
+		}
+
+		private static byte[] ServerSettings(TlDb db)
+		{
+			// v29 -------------------------------------------------------
+			// The client asks for three farm switches through
+			// 0x93D7A0(ServerSetting::find(key, default)):
+			//
+			//   EnableEnterFarm   default "true"
+			//   CheckFarmPeirod   default "1"    <- note the original typo
+			//
+			// 0x93D7A0 returns the CALLER'S DEFAULT when the key is absent
+			// (0x402C90 only writes "not found ServerSettingKey : %s(default:%s)"
+			// to the log; the string it returns is the default). So a missing
+			// CheckFarmPeirod does NOT disable the check -- it ENABLES it.
+			//
+			// With the check on, three separate places compare a 64-bit value
+			// copied from myFarm+0x48 (the FIRST u64 of the op 18 farm struct)
+			// against "now" and pop MSG_FARM_EXPIRED_PERIOD when it is in the
+			// past:
+			//   0x805A0E  MyFarmJoin            (park clown -> my farm)
+			//   0x85837E  farm window
+			//   0x6E42B2  shared farm helper
+			//
+			// tblserversettinginfo has only 11 rows and none of them is
+			// CheckFarmPeirod, so the client falls back to "1" and runs the
+			// check. We can inject it explicitly, but v29 did that by default
+			// and the client hung at LOADING right after, so the default is
+			// now "keep" = send exactly what the DB holds (v28 behaviour).
+			//
+			// friendopt.ini:  farmperiod=keep -> do not inject (default, v28)
+			//                 farmperiod=0    -> force CheckFarmPeirod=0
+			//                 farmperiod=1    -> force CheckFarmPeirod=1
+			string period = FriendOpt("farmperiod", "keep").Trim().ToLowerInvariant();
+			bool inject = period == "0" || period == "1";
+			List<KeyValuePair<string, string>> rows = new List<KeyValuePair<string, string>>();
+			bool hasPeriod = false;
+			foreach (KeyValuePair<string, string> row in db.ClientSettings)
+			{
+				if (string.Equals(row.Key, "CheckFarmPeirod", StringComparison.OrdinalIgnoreCase))
+				{
+					hasPeriod = true;
+					rows.Add(inject
+						? new KeyValuePair<string, string>(row.Key, period)
+						: row);
+				}
+				else
+				{
+					rows.Add(row);
+				}
+			}
+			if (inject && !hasPeriod)
+			{
+				rows.Add(new KeyValuePair<string, string>("CheckFarmPeirod", period));
+			}
+			TlWriter w = new TlWriter((int)TlAgentPacket.SERVER_SETTING_INFO).U32(rows.Count);
+			foreach (KeyValuePair<string, string> row in rows)
+			{
+				w.String(row.Key).String(row.Value ?? "");
+			}
+			TlLog.Info("server settings " + rows.Count + " rows, farmperiod=" + period);
+			return w.Payload();
+		}
+
+		private static void SendServerTime(NetworkStream stream, TlLink link, Session session, TlDb db, bool withSeed)
+		{
+			TlCharacter me = Current(db, session);
+			ulong clock = (ulong)DateTime.UtcNow.ToFileTimeUtc();
+			if (session.ClockAnchor == 0)
+			{
+				session.ClockAnchor = clock;
+				session.ClockAtUtc = DateTime.UtcNow;
+			}
+			TlWriter w = new TlWriter((int)TlAgentPacket.SERVER_TIME);
+			w.U32((uint)(session.AccountId ?? 0));
+			if (withSeed && !session.SeedConsumed)
+			{
+				w.I32(Seed);
+			}
+			int exp = me != null ? me.Experience : 0;
+			w.U32(me != null ? me.Money : 0).U32(HellEntryLicense).U32(exp).U32(0);
+			if (withSeed)
+			{
+				TlLog.Info("rank exp " + exp);
+			}
+			w.U32((int)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+			w.Zeros(88).U8(0).Zeros(8).U8(0).U8(0).U64(session.ClockAnchor);
+			w.Bytes(RelayAddress());
+			w.Bool(false).U32(0);
+			Send(stream, link, w.Payload());
+		}
+
+		private static byte[] RelayAddress()
+		{
+			byte[] o = new byte[16];
+			string host = string.IsNullOrEmpty(AdvertisedHost) ? "127.0.0.1" : AdvertisedHost;
+			IPAddress ip;
+			if (!IPAddress.TryParse(host, out ip) || ip.AddressFamily != AddressFamily.InterNetwork)
+			{
+				ip = IPAddress.Parse("127.0.0.1");
+			}
+			byte[] addr = ip.GetAddressBytes();
+			int port = RelayPort;
+			o[0] = 2;
+			o[2] = (byte)(port >> 8);
+			o[3] = (byte)port;
+			Buffer.BlockCopy(addr, 0, o, 4, 4);
+			return o;
+		}
+
+		private static TlCharacter Current(TlDb db, Session session)
+		{
+			return Current(db, session, true);
+		}
+
+		private static TlCharacter Current(TlDb db, Session session, bool playedModel)
+		{
+			if (session.AccountId == null)
+			{
+				return null;
+			}
+			List<TlCharacter> list = db.ListCharacters(session.AccountId.Value);
+			TlCharacter found = null;
+			if (session.CharacterSetNum != null)
+			{
+				foreach (TlCharacter row in list)
+				{
+					if (row.CreatorSetNum == session.CharacterSetNum.Value)
+					{
+						found = row;
+						break;
+					}
+				}
+			}
+			TlCharacter ch = found ?? (list.Count > 0 ? list[0] : null);
+			if (ch == null || !playedModel)
+			{
+				return ch;
+			}
+			if (session.PlayedModel != null && session.PlayedModel.Value > 0)
+			{
+				ch.ModelId = session.PlayedModel.Value;
+			}
+			return ch;
+		}
+
+		private static void RememberModel(TlDb db, Session session, TlCharacter me, int model)
+		{
+			session.PlayedModel = model;
+			if (me == null || session.AccountId == null)
+			{
+				return;
+			}
+			me.ModelId = model;
+			foreach (TlItem it in me.Items)
+			{
+				if (it.FdPosition != 0)
+				{
+					continue;
+				}
+				bool on = it.FdCharacter == model;
+				if (it.Equipped != on)
+				{
+					db.SetItemWorn(session.AccountId.Value, it.ItemNum, on);
+					it.Equipped = on;
+				}
+			}
+		}
+
+		private static void ApplySuit(TlDb db, Session session, TlCharacter me, byte[] raw)
+		{
+			if (me == null || raw == null || raw.Length < 34 || session.AccountId == null)
+			{
+				return;
+			}
+			ushort[] words = new ushort[17];
+			for (int i = 0; i < 17; i++)
+			{
+				words[i] = (ushort)(raw[i * 2] | (raw[i * 2 + 1] << 8));
+			}
+			int worn = 0;
+			for (int pos = 1; pos <= 9; pos++)
+			{
+				int style = words[pos];
+				if (style == 65535)
+				{
+					continue;
+				}
+				if (style == 0)
+				{
+					foreach (TlItem it in me.Items)
+					{
+						if (it.FdPosition != pos || !it.Equipped)
+						{
+							continue;
+						}
+						if (it.FdCharacter != 0 && it.FdCharacter != me.ModelId)
+						{
+							continue;
+						}
+						db.SetItemWorn(session.AccountId.Value, it.ItemNum, false);
+						it.Equipped = false;
+					}
+					continue;
+				}
+				TlItem match = null;
+				foreach (TlItem it in me.Items)
+				{
+					if (it.FdPosition != pos || it.FdItemKind != style)
+					{
+						continue;
+					}
+					if (it.FdCharacter != 0 && it.FdCharacter != me.ModelId)
+					{
+						continue;
+					}
+					match = it;
+					if (it.Equipped)
+					{
+						break;
+					}
+				}
+				if (match == null)
+				{
+					TlLog.Info("suit slot " + pos + " kind " + style + " not owned");
+					continue;
+				}
+				foreach (TlItem other in me.Items)
+				{
+					if (other.ItemNum == match.ItemNum || other.FdPosition != pos || !other.Equipped)
+					{
+						continue;
+					}
+					if (other.FdCharacter != 0 && other.FdCharacter != me.ModelId)
+					{
+						continue;
+					}
+					db.SetItemWorn(session.AccountId.Value, other.ItemNum, false);
+					other.Equipped = false;
+				}
+				if (!match.Equipped)
+				{
+					db.SetItemWorn(session.AccountId.Value, match.ItemNum, true);
+					match.Equipped = true;
+				}
+				worn++;
+			}
+			TlLog.Info("suit model " + me.ModelId + " worn " + worn);
+		}
+
+		private static byte[] UserInfo(TlDb db, Session session, string asked)
+		{
+			byte[] body = UserInfoBody(db, session, asked);
+			TlWriter w = new TlWriter((int)TlAgentPacket.GET_USER_INFO_ACK);
+			w.Bytes(body);
+			return w.Payload();
+		}
+
+		/// <summary>
+		/// The bare GET_USER_INFO body, without the 111 opcode.
+		///
+		/// The farm HUD reuses the exact same layout: clicking the farm master
+		/// sends farm op 100 (one u32 user number) and the client parses the
+		/// answer at 0x952740 (farm op 101):
+		///   0x952750 vtbl+0xC u32   -> result, must be 0 or it takes 0x9528B9
+		///   0x952780 0x919560 STR
+		///   0x95278F 0x919560 STR
+		///   0x9527A3 vtbl+0xC u32
+		///   0x9527B5 vtbl+0xC u32
+		///   0x9527C7 vtbl+0xC 0x22  -> 34 byte appearance
+		///   0x9527D4 0x919560 STR
+		///   0x9527E3 0x919560 STR
+		///   0x9527F7 vtbl+0xC u32
+		///   0x952809 vtbl+0xC 0x58  -> 88 byte game block
+		///   ...
+		/// i.e. byte for byte what 111 carries, so both share this builder.
+		/// </summary>
+		private static byte[] UserInfoBody(TlDb db, Session session, string asked)
+		{
+			// The book ("TalesBook") opens for another player but stayed closed
+			// for the player's own character. The client asks for itself with an
+			// empty nickname, and FindOnline("") always returned null, so the
+			// reply carried an empty name and the window refused to build.
+			// Resolve "me" from the session instead of the live-name index.
+			TlCharacter self = Current(db, session);
+			string myNick = self != null && self.Nickname != null ? self.Nickname : "";
+			bool isSelf = asked == null || asked.Length == 0
+				|| (myNick.Length > 0 && string.Equals(asked, myNick, StringComparison.OrdinalIgnoreCase));
+			TlCharacter ch = isSelf ? self : FindOnline(db, asked);
+			if (ch == null && !isSelf && db != null && !string.IsNullOrEmpty(asked))
+			{
+				// Offline players were dropped here: FindOnline only walks the
+				// live sessions, so a friend who is not connected produced a
+				// reply whose user number, appearance and stats were all zero
+				// (hex dump: ...00-00-00-00-00-00-00-00-05-00-00-00 "test2").
+				// The client then had nothing to look the name up by, which is
+				// why the name box stayed empty even though the two nickname
+				// strings were on the wire. Fall back to the stored row.
+				ch = db.FindByNickname(asked);
+			}
+			string shown = ch != null && !string.IsNullOrEmpty(ch.Nickname) ? ch.Nickname : (asked ?? "");
+			byte[] look = ch != null ? Appearance(ch) : new byte[34];
+			// One timestamp for the whole reply: 座席時間 / 最終ログイン / the
+			// USERINFO pair all read the same "now". Filling them is what stops
+			// the window from printing 1970年01月01日 09時00分.
+			//
+			// v26: but filling them is also what started crashing the window.
+			// Byte-for-byte comparison of the same 278-byte reply:
+			//   16:37 build -> ... 16-00-00-00 | 00 x N              -> card opened
+			//   18:26 build -> ... 16-00-00-00 | 00 x N | now | 0 |
+			//                   now | FF FF FF FF FF FF FF FF      -> disconnect
+			// So this is now a hot switch, default = the 16:30 behaviour.
+			//   cardtime=zero (default) timestamps off, sentinel off
+			//   cardtime=safe           timestamps on,  sentinel off
+			//   cardtime=full           timestamps on,  sentinel on  (crashes)
+			string cardTime = FriendOpt("cardtime", "zero");
+			long nowMs = cardTime == "zero" ? 0L : NowUnixMs();
+			bool sentinel = cardTime == "full";
+			TlWriter w = TlWriter.Bare(320);
+			// GET_USER_INFO_ACK (111) layout, read back from the client's own
+			// parser at 0x95515C. Every field lands in one big struct based at
+			// ebp-0x112C, so the offsets below are that struct's members - and
+			// they prove the wire order is NOT (nick, guild):
+			//
+			//   0x95518C 0x919560 STR -> [ebp-0x1110] = obj+0x1C
+			//   0x9551A1 0x919560 STR -> [ebp-0x112C] = obj+0x00
+			//   0x9551AF 0x920270 u32 -> obj+0x70
+			//   0x9551BD 0x920270 u32 -> obj+0x74
+			//   0x9551CB 0x9194B0 [34]-> obj+0x78   appearance
+			//   0x9551D9 0x919560 STR -> obj+0x38
+			//   0x9551E7 0x919560 STR -> obj+0x54
+			//   0x9551F5 0x920270 u32 -> obj+0x9C
+			//   0x955203 0x921430 [88]-> obj+0xA0   game block
+			//   0x955211 u32 -> obj+0x160 / 0x9551F u32 -> obj+0x164 / 0x95512D u32 -> obj+0x168
+			//   0x95523B 0x9194C0 [8]  -> obj+0x170
+			//   0x955249 u32 -> obj+0x1F0 / 0x955257 u32 -> obj+0x1F4
+			//   0x955263 0x919970      -> obj+0xF8   USERINFO, 0x64 bytes
+			//   0x955271 0x919540 u8   -> profile present flag
+			//   0x955286 0x9312B0      -> obj+0x178  profile body
+			//
+			// obj+0x00 is the first member of a user-info struct, i.e. the
+			// nickname, and it is filled by the SECOND string on the wire.
+			// The old build wrote the nickname into the first slot, so the
+			// window's name box stayed empty. friendopt.ini:
+			//   uinick=both  (default) nick in both slots - name always shows
+			//   uinick=swap  guild empty, nick in the second slot (clean)
+			//   uinick=all   nick in every string slot, to find out which one
+			//                the window's name box actually reads
+			string nickMode = FriendOpt("uinick", "both");
+			string slotA = nickMode == "swap" ? "" : shown;   // obj+0x1C
+			string slotB = shown;                             // obj+0x00
+			string slotC = nickMode == "all" ? shown : "";    // obj+0x38
+			string slotD = nickMode == "all" ? shown : "";    // obj+0x54
+			int level = ch != null && ch.Experience > 0 ? ch.Experience : 0;
+			int model = ch != null ? ch.ModelId : 0;
+			w.U32(0);                                  // kind = full info
+			w.String(slotA);                           // obj+0x1C
+			w.String(slotB);                           // obj+0x00  nickname
+			w.U32(level);                              // obj+0x70
+			w.U32(model);                              // obj+0x74
+			w.Bytes(look);                             // obj+0x78  34 bytes
+			w.String(slotC).String(slotD);             // obj+0x38 / +0x54
+			w.U32(0);                                  // obj+0x9C
+			WriteGameInfo(w, nowMs, sentinel);         // obj+0xA0  game block, 88 bytes
+			w.U32(0).U32(0).U32(0);                    // obj+0x160..0x168
+			w.U64((ulong)Math.Max(0, nowMs));          // obj+0x170  last logout
+			w.U32(0).U32(0);                           // obj+0x1F0 / 0x1F4
+			// USERINFO block at obj+0xF8 - the piece that was missing.
+			w.U32(ch != null ? ch.Id : 0);             // user number
+			w.U32(0);
+			w.U32(0);
+			w.U32(0);
+			w.Ansi(shown);                             // nickname
+			w.Ansi("");                                // guild
+			// Two u64 timestamps land in USERINFO +0x88 / +0x90. They used to be
+			// 0, and the window rendered 座席時間 as 1970年01月01日 09時00分 - the
+			// client is JST, so epoch zero prints as 09:00. See NowUnixMs().
+			w.U64((ulong)Math.Max(0, nowMs));          // USERINFO +0x88
+			w.U64((ulong)Math.Max(0, nowMs));          // USERINFO +0x90
+			w.U8(0);
+			w.U8(0);
+			w.U32(0);
+			w.U32(0);
+			// Profile flag + body.
+			//
+			// The 111 parser reads this at 0x955271 and branches on it:
+			//   0x955271 0x919540 BOOL -> flag
+			//   0x955276 cmp byte [flag], 1
+			//   0x95527D jne 0x95528D   -> push 0xB580EC "Profile Don't be Received"
+			//   0x955286 call 0x9312B0  -> parse the body (only when flag == 1)
+			//
+			// 0x9312B0 reads five u8 flags and those are the five 非公開 toggles
+			// the window shows (等級 / 職業 / 状態 / 伴侶 / 家族). Sending zeros
+			// made every one of them private. When the gate flag is 1 the reader
+			// also takes an 8-byte block, one u8 and three STRs, so those are
+			// always supplied - extra bytes are simply ignored when it stops
+			// early, and nothing can read past the end of the frame.
+			w.U8(1);                                   // profile present
+			w.U8(1).U8(1).U8(1).U8(1).U8(1);           // five sections public
+			w.Zeros(8);
+			w.U8(0);
+			w.Ansi("").Ansi("").Ansi("");
+			return w.Payload();
+		}
+
+		private static TlCharacter FindOnline(TlDb db, string name)
+		{
+			if (string.IsNullOrEmpty(name))
+			{
+				return null;
+			}
+			Session found = null;
+			lock (SendLock)
+			{
+				foreach (Live live in Lives)
+				{
+					if (live.Session != null && string.Equals(live.Name, name, StringComparison.OrdinalIgnoreCase))
+					{
+						found = live.Session;
+						break;
+					}
+				}
+			}
+			return found == null ? null : Current(db, found);
+		}
+
+		private static byte[] Appearance(TlCharacter ch)
+		{
+			return Appearance(ch, ch.ModelId);
+		}
+
+		private static byte[] Appearance(TlCharacter ch, int model)
+		{
+			ushort[] words = new ushort[17];
+			words[0] = (ushort)model;
+			foreach (TlItem it in ch.Items)
+			{
+				if (!it.Equipped || it.FdPosition < 1 || it.FdPosition > 9)
+				{
+					continue;
+				}
+				if (it.FdCharacter != 0 && it.FdCharacter != model)
+				{
+					continue;
+				}
+				words[it.FdPosition] = (ushort)it.FdItemKind;
+			}
+			words[12] = (ushort)ch.CreatorSetNum;
+			byte[] raw = new byte[34];
+			for (int i = 0; i < 17; i++)
+			{
+				raw[i * 2] = (byte)words[i];
+				raw[i * 2 + 1] = (byte)(words[i] >> 8);
+			}
+			return raw;
+		}
+
+		private static string Hex(TlReader reader)
+		{
+			int n = reader.Remaining > 32 ? 32 : reader.Remaining;
+			if (n <= 0)
+			{
+				return "";
+			}
+			byte[] b = reader.Bytes(n);
+			return BitConverter.ToString(b);
+		}
+
+		/// <summary>Hex dump of an already-built buffer, for offset forensics.</summary>
+		private static string HexOf(byte[] buf, int off, int max)
+		{
+			if (buf == null || off >= buf.Length)
+			{
+				return "";
+			}
+			int n = Math.Min(max, buf.Length - off);
+			byte[] b = new byte[n];
+			Buffer.BlockCopy(buf, off, b, 0, n);
+			return BitConverter.ToString(b);
+		}
+
+		private static string Name(int op)
+		{
+			if (Enum.IsDefined(typeof(TlAgentPacket), op))
+			{
+				return ((TlAgentPacket)op).ToString();
+			}
+			return "UNK";
+		}
+	}
+}

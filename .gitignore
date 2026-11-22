@@ -1,0 +1,7 @@
+# Compiled output
+bin/
+
+# Build intermediates / IDE
+obj/
+.vs/
+*.user
