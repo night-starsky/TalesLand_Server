@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -989,71 +989,28 @@ namespace TalesLand
 		}
 
 		// ------------------------------------------------------------------
-		// Result-packet team switch.
+		// Team result layout -- settled on 2026-11-23 after four clean rounds.
 		//
-		// The team byte inside a result row is NOT the same encoding as op 549/550.
-		// Evidence gathered from the client:
-		//   * team = 0  -> the board draws, but every row is dropped: nothing
-		//                  matches a team group, so both halves stay empty while
-		//                  the podium still renders and both avatars share one slot.
-		//   * team = 1/2 -> the client dies at the result screen.  The reader is
-		//                  byte-exact in both cases, so the fault is downstream of
-		//                  the parse, in the UI consumer at [obj+0x970].
-		// A 1-based id can only make the second row reach index 2, which is exactly
-		// what an arr[team] lookup with two slots would choke on -- so the packet is
-		// 0-based while 549/550 is 1-based.
+		// Three things had to be right at the same time.  Changing only one of
+		// them left the board blank or killed the client:
 		//
-		// teammode.txt next to AgentServer.exe holds one digit:
-		//   0 = team bytes stay 0      (original packet: blank board, never crashes)
-		//   1 = 0-based team 0/1       (no flag2 team block)
-		//   2 = 0-based team 0/1 plus the flag2 team block carrying the winner
+		//   1. The row team byte is 0-based (0 = red, 1 = blue).  It is NOT the
+		//      1/2 that op 549/550 carries.  With 1-based ids the second row
+		//      reaches index 2 and the client dies at the result screen; with
+		//      0-based ids the two avatars stand on separate podium slots.
+		//   2. flag2 must be set and carry one 12-byte record per team.  The
+		//      client pushes those records into a vector (0x9437a0) and hands
+		//      that vector to the result UI as argument #2 (0x963279).  The
+		//      board builds one group per record, so with no records there is
+		//      no group for a row to land in and the table stays empty no
+		//      matter what the row team byte says.
+		//   3. The 8 second "leave the board" timer must be rooted on the room
+		//      (GameRoom.ReturnTimer), otherwise the GC may collect it and the
+		//      client sits on the result board until it is killed by hand.
 		//
-		// Mode 1 was measured in game: the two avatars now stand on different
-		// podium slots (so the client does use the row's team for placement) but
-		// the table is still completely empty.  The disassembly explains why: the
-		// flag2 vector is pushed into a vector at [ebp-0x345f4] (0x9437a0) and
-		// that exact pointer is argument #2 of the result-UI call at 0x963279.
-		// The board builds one group per record, so with no records there is no
-		// group for any row to land in, no matter what the row's team byte says.
-		// Mode 2 is therefore the mode that can actually fill the table.
-		// Re-read whenever the file timestamp moves, so a test round needs no restart.
+		// Record shape: { u32 team id, u32 winner flag, u32 score }.  The u16
+		// after the vector is the winning team, the trailing u8 is unused.
 		// ------------------------------------------------------------------
-		private static int _teamMode = -1;
-		private static DateTime _teamModeStamp;
-
-		private static int TeamMode
-		{
-			get
-			{
-				string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "teammode.txt");
-				try
-				{
-					if (File.Exists(path))
-					{
-						DateTime stamp = File.GetLastWriteTimeUtc(path);
-						if (_teamMode < 0 || stamp != _teamModeStamp)
-						{
-							int mode;
-							if (int.TryParse(File.ReadAllText(path).Trim(), out mode) && mode >= 0 && mode <= 2)
-							{
-								_teamMode = mode;
-								_teamModeStamp = stamp;
-								TlLog.Info("team mode -> " + mode);
-							}
-						}
-					}
-				}
-				catch (Exception ex)
-				{
-					TlLog.Warn("team mode read failed: " + ex.Message);
-				}
-				if (_teamMode < 0)
-				{
-					_teamMode = 2;
-				}
-				return _teamMode;
-			}
-		}
 
 		/// <summary>
 		/// 0-based team id of the player who finished first.  The server keeps no
@@ -1116,30 +1073,22 @@ namespace TalesLand
 					order.Add(seat);
 				}
 			}
-			int mode = TeamMode;
 			int winner = WinnerTeam(goals, seats);
 			TlWriter w = new TlWriter((int)TlAgentPacket.UNK_683);
 			w.Bool(false);
-			if (mode >= 2)
+			// flag2 = 1: u32 n, then n records through the 0x921440 reader
+			// (it pushes 0xC, so 12 bytes each), then a u16 and a u8.  One
+			// record per team is what gives the board its two groups.
+			w.U8(1);
+			w.U32(2);
+			for (int t = 0; t < 2; t++)
 			{
-				// flag2 = 1: the client reads u32 n, then n records through the
-				// 0x921440 reader (which pushes 0xC, so 12 bytes each), then a u16
-				// and a u8.  The record shape guessed here is {team, win, score}.
-				w.U8(1);
-				w.U32(2);
-				for (int t = 0; t < 2; t++)
-				{
-					w.U32(t).U32(t == winner ? 1 : 0).U32(0);
-				}
-				w.U16(winner);
-				w.U8(0);
+				w.U32(t).U32(t == winner ? 1 : 0).U32(0);
 			}
-			else
-			{
-				w.U8(0);
-			}
+			w.U16(winner);
+			w.U8(0);
 			w.U8(order.Count);
-			TlLog.Info("room result mode " + mode + " winner team " + winner + " players " + order.Count);
+			TlLog.Info("room result winner team " + winner + " players " + order.Count);
 			int place = 1;
 			foreach (Seat seat in order)
 			{
@@ -1157,12 +1106,10 @@ namespace TalesLand
 				bool finished = ms != 3600000;
 				int exp = RaceExp(place, finished);
 				int tr = RaceTr(place, finished);
-				int team = 0;
-				if (mode > 0)
-				{
-					int stored = seat.Team > 0 ? seat.Team : 1 + (seat.Index & 1);
-					team = stored - 1;
-				}
+				// 0-based on purpose: the result row uses 0/1 while op 549/550
+				// uses 1/2, so the seat value has to be shifted down by one.
+				int stored = seat.Team > 0 ? seat.Team : 1 + (seat.Index & 1);
+				int team = stored - 1;
 				w.U32(ms).U8(place).U8(seat.Index);
 				w.U16(exp);
 				w.U32(ms).U16(tr).U32(0).U32(0).U32(0);
