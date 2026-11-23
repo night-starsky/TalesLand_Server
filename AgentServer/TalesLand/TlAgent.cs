@@ -598,6 +598,110 @@ namespace TalesLand
 			return true;
 		}
 
+		// ------------------------------------------------------------------
+		// Team bookkeeping.
+		//
+		// The client never invents a team for itself: it only sends 549 (its own
+		// pick) and then waits for the 550 echo before it draws the team column.
+		// A room therefore started with every seat on team 0, which is why a
+		// freshly created team room showed no colour at all and the result board
+		// had no team to group its rows by.  The server now assigns a team the
+		// moment a seat is created and echoes 550 to the whole room.
+		//
+		// Seats are stored 1-based (1 = red, 2 = blue) because that is exactly
+		// what 549 carries on the wire.  The result packet uses a different
+		// encoding and is dealt with inside GameResult.
+		// ------------------------------------------------------------------
+		private static int PickTeam(GameRoom room)
+		{
+			if (!room.Team)
+			{
+				return 0;
+			}
+			int one = 0;
+			int two = 0;
+			foreach (Seat seat in room.Seats)
+			{
+				if (seat.Team == 1)
+				{
+					one++;
+				}
+				else if (seat.Team == 2)
+				{
+					two++;
+				}
+			}
+			if (one == 0 && two == 0)
+			{
+				return 1;
+			}
+			return one <= two ? 1 : 2;
+		}
+
+		private static byte[] TeamNote(int index, int team)
+		{
+			return new TlWriter((int)TlAgentPacket.ROOM_PLAYER_SELECT_TEAM).U8(index).U8(team).Payload();
+		}
+
+		/// <summary>
+		/// A team battle with every seat on the same team is a degenerate match:
+		/// the board has one group, the podium has nothing to compare and the
+		/// result rows land in a team nobody is scored against.  The client lets
+		/// the master start it anyway, so the server re-splits the seats by index
+		/// at start time and echoes the new teams.  Only the all-one-team case is
+		/// touched -- an intentional 2v1 is left alone.
+		/// </summary>
+		private static List<RoomNote> BalanceTeams(int roomId)
+		{
+			List<int> users = new List<int>();
+			List<byte[]> notes = new List<byte[]>();
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (!Rooms.TryGetValue(roomId, out room) || !room.Team || room.Seats.Count < 2)
+				{
+					return new List<RoomNote>();
+				}
+				bool anyOne = false;
+				bool anyTwo = false;
+				foreach (Seat seat in room.Seats)
+				{
+					if (seat.Team == 1)
+					{
+						anyOne = true;
+					}
+					else if (seat.Team == 2)
+					{
+						anyTwo = true;
+					}
+				}
+				if (anyOne && anyTwo)
+				{
+					return new List<RoomNote>();
+				}
+				List<Seat> sorted = new List<Seat>(room.Seats);
+				sorted.Sort(delegate(Seat a, Seat b) { return a.Index.CompareTo(b.Index); });
+				int team = 1;
+				foreach (Seat seat in sorted)
+				{
+					seat.Team = team;
+					notes.Add(TeamNote(seat.Index, team));
+					team = team == 1 ? 2 : 1;
+				}
+				foreach (Seat seat in room.Seats)
+				{
+					users.Add(seat.UserNum);
+				}
+			}
+			List<RoomNote> result = new List<RoomNote>();
+			foreach (byte[] note in notes)
+			{
+				result.AddRange(NotesFor(users, note));
+			}
+			TlLog.Info("room teams rebalanced " + roomId + " -> " + notes.Count + " seats");
+			return result;
+		}
+
 		private static byte[] EnterRoomFail(int reason, bool extra)
 		{
 			TlWriter w = new TlWriter((int)TlAgentPacket.ENTER_ROOM_ACK).U32(EnterRoomFailed).U8(reason);
@@ -750,7 +854,12 @@ namespace TalesLand
 				}
 				int done = room.Goals.Count;
 				all = room.Seats.Count > 0 && done >= room.Seats.Count;
-				first = done == 1 && room.GoalWindow == null;
+				// Any goal that lands while no window is armed opens one.  Keying
+				// this on done == 1 meant that a leftover window (or a goal that
+				// arrived while the previous round was still unwinding) silently
+				// disabled the countdown, and the match never reached the result
+				// screen -- the "stuck before settlement" hang.
+				first = done > 0 && room.GoalWindow == null;
 				if (first && room.Goals.Count > 0)
 				{
 					anchor = room.Goals[0].Milliseconds;
@@ -796,26 +905,33 @@ namespace TalesLand
 		private static void PublishResult(int roomId)
 		{
 			List<RoomNote> notes = FinishRaceNotes(roomId);
-			if (notes.Count == 0)
-			{
-				return;
-			}
-			SendRoomNotes(notes);
 			bool arm = false;
 			lock (RoomsLock)
 			{
 				GameRoom room;
-				if (Rooms.TryGetValue(roomId, out room) && !room.ReturnArmed)
+				if (Rooms.TryGetValue(roomId, out room))
 				{
-					room.ReturnArmed = true;
-					arm = true;
+					// The window is cleared whatever happens below.  If it stayed
+					// armed after an empty publish, the next round's first finisher
+					// would find GoalWindow != null and no countdown would ever open.
 					if (room.GoalWindow != null)
 					{
 						room.GoalWindow.Dispose();
 						room.GoalWindow = null;
 					}
+					if (notes.Count > 0 && !room.ReturnArmed)
+					{
+						room.ReturnArmed = true;
+						arm = true;
+					}
 				}
 			}
+			if (notes.Count == 0)
+			{
+				TlLog.Info("room result skipped " + roomId);
+				return;
+			}
+			SendRoomNotes(notes);
 			if (arm)
 			{
 				new Timer(delegate(object state) { ReturnToRoom(roomId); }, null, 8000, Timeout.Infinite);
@@ -834,6 +950,94 @@ namespace TalesLand
 			SendRoomNotes(NotesFor(users, new TlWriter((int)TlAgentPacket.EMBLEM_ROOM_RESULT_FOR_MISSION_CHECK_NOTIFY).Payload()));
 			SendRoomNotes(NotesFor(users, new TlWriter((int)TlAgentPacket.MOVE_TO_GAME_ROOM).Payload()));
 			TlLog.Info("room back " + roomId);
+		}
+
+		// ------------------------------------------------------------------
+		// Result-packet team switch.
+		//
+		// The team byte inside a result row is NOT the same encoding as op 549/550.
+		// Evidence gathered from the client:
+		//   * team = 0  -> the board draws, but every row is dropped: nothing
+		//                  matches a team group, so both halves stay empty while
+		//                  the podium still renders and both avatars share one slot.
+		//   * team = 1/2 -> the client dies at the result screen.  The reader is
+		//                  byte-exact in both cases, so the fault is downstream of
+		//                  the parse, in the UI consumer at [obj+0x970].
+		// A 1-based id can only make the second row reach index 2, which is exactly
+		// what an arr[team] lookup with two slots would choke on -- so the packet is
+		// 0-based while 549/550 is 1-based.
+		//
+		// teammode.txt next to AgentServer.exe holds one digit:
+		//   0 = team bytes stay 0      (original packet: blank board, never crashes)
+		//   1 = 0-based team 0/1       (no flag2 team block)
+		//   2 = 0-based team 0/1 plus the flag2 team block carrying the winner
+		// Re-read whenever the file timestamp moves, so a test round needs no restart.
+		// ------------------------------------------------------------------
+		private static int _teamMode = -1;
+		private static DateTime _teamModeStamp;
+
+		private static int TeamMode
+		{
+			get
+			{
+				string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "teammode.txt");
+				try
+				{
+					if (File.Exists(path))
+					{
+						DateTime stamp = File.GetLastWriteTimeUtc(path);
+						if (_teamMode < 0 || stamp != _teamModeStamp)
+						{
+							int mode;
+							if (int.TryParse(File.ReadAllText(path).Trim(), out mode) && mode >= 0 && mode <= 2)
+							{
+								_teamMode = mode;
+								_teamModeStamp = stamp;
+								TlLog.Info("team mode -> " + mode);
+							}
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("team mode read failed: " + ex.Message);
+				}
+				if (_teamMode < 0)
+				{
+					_teamMode = 1;
+				}
+				return _teamMode;
+			}
+		}
+
+		/// <summary>
+		/// 0-based team id of the player who finished first.  The server keeps no
+		/// team score of its own, so the winning team is simply the team that owns
+		/// the fastest finisher -- which is also what the podium should show.
+		/// </summary>
+		private static int WinnerTeam(List<GoalMark> goals, List<Seat> seats)
+		{
+			GoalMark best = null;
+			foreach (GoalMark goal in goals)
+			{
+				if (best == null || goal.Milliseconds < best.Milliseconds)
+				{
+					best = goal;
+				}
+			}
+			if (best == null)
+			{
+				return 0;
+			}
+			foreach (Seat seat in seats)
+			{
+				if (seat.UserNum == best.UserNum)
+				{
+					int stored = seat.Team > 0 ? seat.Team : 1 + (seat.Index & 1);
+					return stored - 1;
+				}
+			}
+			return 0;
 		}
 
 		private static byte[] GameResult(List<GoalMark> goals, List<Seat> seats)
@@ -867,8 +1071,30 @@ namespace TalesLand
 					order.Add(seat);
 				}
 			}
+			int mode = TeamMode;
+			int winner = WinnerTeam(goals, seats);
 			TlWriter w = new TlWriter((int)TlAgentPacket.UNK_683);
-			w.Bool(false).Bool(false).U8(order.Count);
+			w.Bool(false);
+			if (mode >= 2)
+			{
+				// flag2 = 1: the client reads u32 n, then n records through the
+				// 0x921440 reader (which pushes 0xC, so 12 bytes each), then a u16
+				// and a u8.  The record shape guessed here is {team, win, score}.
+				w.U8(1);
+				w.U32(2);
+				for (int t = 0; t < 2; t++)
+				{
+					w.U32(t).U32(t == winner ? 1 : 0).U32(0);
+				}
+				w.U16(winner);
+				w.U8(0);
+			}
+			else
+			{
+				w.U8(0);
+			}
+			w.U8(order.Count);
+			TlLog.Info("room result mode " + mode + " winner team " + winner + " players " + order.Count);
 			int place = 1;
 			foreach (Seat seat in order)
 			{
@@ -886,6 +1112,12 @@ namespace TalesLand
 				bool finished = ms != 3600000;
 				int exp = RaceExp(place, finished);
 				int tr = RaceTr(place, finished);
+				int team = 0;
+				if (mode > 0)
+				{
+					int stored = seat.Team > 0 ? seat.Team : 1 + (seat.Index & 1);
+					team = stored - 1;
+				}
 				w.U32(ms).U8(place).U8(seat.Index);
 				w.U16(exp);
 				w.U32(ms).U16(tr).U32(0).U32(0).U32(0);
@@ -893,8 +1125,8 @@ namespace TalesLand
 				{
 					Database.AddPlayReward(seat.UserNum, exp, tr);
 				}
-				TlLog.Info("room reward user " + seat.UserNum + " place " + place + " exp " + exp + " tr " + tr);
-				w.U8(0).U8(0).U16(0).U16(0).U32(0);
+				TlLog.Info("room reward user " + seat.UserNum + " place " + place + " exp " + exp + " tr " + tr + " team " + team + " (seat " + seat.Team + ")");
+				w.U8(team).U8(0).U16(0).U16(0).U32(0);
 				// One entry in each list so the result screen has a row object to read.
 				w.U32(1).U32(0).U32(1).U32(0).Zeros(28).U32(0);
 				place++;
@@ -975,7 +1207,9 @@ namespace TalesLand
 					Rooms.Remove(room.Id);
 				}
 				room.Seats.Clear();
-				room.Seats.Add(new Seat { UserNum = userNum, Index = 0, Name = name, Card = card });
+				// The host of a team room starts on red so the room already looks
+				// like a match the instant it is created.
+				room.Seats.Add(new Seat { UserNum = userNum, Index = 0, Name = name, Card = card, Team = room.Team ? 1 : 0 });
 				Rooms[room.Id] = room;
 			}
 			List<RoomNote> notes = new List<RoomNote>();
@@ -1004,6 +1238,7 @@ namespace TalesLand
 			GameRoom room = null;
 			int index = 0;
 			int master = 0;
+			int teamOfJoiner = 0;
 			byte[] card = null;
 			lock (RoomsLock)
 			{
@@ -1038,9 +1273,11 @@ namespace TalesLand
 					present.Add(seat.Card);
 				}
 				card = NewRoomUser(userNum, name, me, index, session.UdpBlock);
-				found.Seats.Add(new Seat { UserNum = userNum, Index = index, Name = name, Card = card });
+				int seatTeam = PickTeam(found);
+				found.Seats.Add(new Seat { UserNum = userNum, Index = index, Name = name, Card = card, Team = seatTeam });
 				room = found;
 				master = found.Master;
+				teamOfJoiner = seatTeam;
 			}
 			session.GameIndex = index;
 			session.RoomId = room.Id;
@@ -1051,6 +1288,15 @@ namespace TalesLand
 			result.Self.Add(card);
 			result.Self.Add(new TlWriter((int)TlAgentPacket.SET_MASTER).U8(master).Payload());
 			result.Others = NotesFor(others, card);
+			if (teamOfJoiner > 0)
+			{
+				// The joiner needs its own 550 too, otherwise its team column stays
+				// empty until the player clicks a team button by hand.
+				byte[] teamNote = TeamNote(index, teamOfJoiner);
+				result.Self.Add(teamNote);
+				result.Others.AddRange(NotesFor(others, teamNote));
+			}
+			TlLog.Info("room join " + roomId + " index " + index + " team " + teamOfJoiner);
 			return result;
 		}
 
@@ -2077,6 +2323,12 @@ namespace TalesLand
 				Send(stream, link, card);
 				// Without this the client leaves the master flag clear, so a created room looks like a join.
 				Send(stream, link, new TlWriter((int)TlAgentPacket.SET_MASTER).U8(0).Payload());
+				if (team)
+				{
+					// The host starts on red. Without this 550 the team column of a
+					// freshly created team room stays blank until a button is pressed.
+					Send(stream, link, TeamNote(0, 1));
+				}
 				SendRoomNotes(replaced);
 				TlLog.Info("room " + roomId + " created kind " + gameKind + " map " + DefaultRaceMap);
 				return;
@@ -3754,6 +4006,16 @@ namespace TalesLand
 							room.Loaded.Clear();
 							room.Goals.Clear();
 							room.ResultSent = false;
+							// Both of these are per-round. Leaving them armed across a
+							// restart is what made the second round hang: the first
+							// finisher saw a stale GoalWindow, so the countdown never
+							// started and no result was ever published.
+							room.ReturnArmed = false;
+							if (room.GoalWindow != null)
+							{
+								room.GoalWindow.Dispose();
+								room.GoalWindow = null;
+							}
 							if (map != 0)
 							{
 								room.Map = map;
@@ -3766,6 +4028,10 @@ namespace TalesLand
 					TlLog.Info("room go denied index " + index + " master " + master);
 					return;
 				}
+				// A team battle where every seat sits on one team has no second
+				// group to compare against; split them now, before the loading
+				// screen freezes the seat colours.
+				SendRoomNotes(BalanceTeams(session.RoomId));
 				byte[] loading = new TlWriter((int)TlAgentPacket.START_LOADING_ACK).U16(map).U32(seed).Payload();
 				List<int> users = RoomUsers(session.RoomId);
 				if (users.Count == 0)
