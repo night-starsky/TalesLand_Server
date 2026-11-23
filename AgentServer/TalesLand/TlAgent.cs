@@ -200,6 +200,13 @@ namespace TalesLand
 			public bool ResultSent;
 			public bool ReturnArmed;
 			public Timer GoalWindow;
+			// The 8 second "leave the result board" timer has to be reachable from
+			// the room, otherwise the GC is free to collect it before it fires and
+			// the MOVE_TO_GAME_ROOM is never sent -- the client then sits on the
+			// result board forever.  That is the intermittent "stuck at the result
+			// screen" report: the same build returns in 8s or hangs depending on
+			// when a collection happens to run.
+			public Timer ReturnTimer;
 			public readonly HashSet<int> Loaded = new HashSet<int>();
 			public readonly List<GoalMark> Goals = new List<GoalMark>();
 			public readonly List<Seat> Seats = new List<Seat>();
@@ -934,15 +941,44 @@ namespace TalesLand
 			SendRoomNotes(notes);
 			if (arm)
 			{
-				new Timer(delegate(object state) { ReturnToRoom(roomId); }, null, 8000, Timeout.Infinite);
+				// The timer must be reachable from the room.  A bare
+				// `new Timer(...)` has no live reference, so the GC may collect it
+				// before the 8 seconds elapse and the callback never runs.
+				Timer back = new Timer(delegate(object state) { ReturnToRoom(roomId); }, null, 8000, Timeout.Infinite);
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (Rooms.TryGetValue(roomId, out room))
+					{
+						if (room.ReturnTimer != null)
+						{
+							room.ReturnTimer.Dispose();
+						}
+						room.ReturnTimer = back;
+					}
+					else
+					{
+						back.Dispose();
+					}
+				}
 			}
 		}
 
 		private static void ReturnToRoom(int roomId)
 		{
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (Rooms.TryGetValue(roomId, out room) && room.ReturnTimer != null)
+				{
+					room.ReturnTimer.Dispose();
+					room.ReturnTimer = null;
+				}
+			}
 			List<int> users = RoomUsers(roomId);
 			if (users.Count == 0)
 			{
+				TlLog.Info("room back skipped " + roomId + " no users");
 				return;
 			}
 			// 694 asks to leave. The frame only leaves once the result board has finished and this
@@ -971,6 +1007,15 @@ namespace TalesLand
 		//   0 = team bytes stay 0      (original packet: blank board, never crashes)
 		//   1 = 0-based team 0/1       (no flag2 team block)
 		//   2 = 0-based team 0/1 plus the flag2 team block carrying the winner
+		//
+		// Mode 1 was measured in game: the two avatars now stand on different
+		// podium slots (so the client does use the row's team for placement) but
+		// the table is still completely empty.  The disassembly explains why: the
+		// flag2 vector is pushed into a vector at [ebp-0x345f4] (0x9437a0) and
+		// that exact pointer is argument #2 of the result-UI call at 0x963279.
+		// The board builds one group per record, so with no records there is no
+		// group for any row to land in, no matter what the row's team byte says.
+		// Mode 2 is therefore the mode that can actually fill the table.
 		// Re-read whenever the file timestamp moves, so a test round needs no restart.
 		// ------------------------------------------------------------------
 		private static int _teamMode = -1;
@@ -1004,7 +1049,7 @@ namespace TalesLand
 				}
 				if (_teamMode < 0)
 				{
-					_teamMode = 1;
+					_teamMode = 2;
 				}
 				return _teamMode;
 			}
@@ -4015,6 +4060,11 @@ namespace TalesLand
 							{
 								room.GoalWindow.Dispose();
 								room.GoalWindow = null;
+							}
+							if (room.ReturnTimer != null)
+							{
+								room.ReturnTimer.Dispose();
+								room.ReturnTimer = null;
 							}
 							if (map != 0)
 							{
