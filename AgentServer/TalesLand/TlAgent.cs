@@ -2894,7 +2894,26 @@ namespace TalesLand
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_REQ)
 			{
+				// v38: this is the farm WAREHOUSE list, and we used to answer it
+				// with BEGIN + ALL and zero rows, i.e. "you own nothing".
+				// That is the "回到农场仓库没有半个东西" report.
+				//
+				// The client has a real handler for the middle packet: op 27
+				// (0x951110) reads u32 count then count * 48-byte records and
+				// hands the vector to farmWindow vtable+0x678, while op 30
+				// (0x9511A6) hands its records to +0x684 -- two different lists.
+				// So the warehouse is op 27, not op 30.
+				//
+				// friendopt.ini: farmwarehouse=1 (default) send op 27 with the
+				// items this farm has; 0 = old empty behaviour.
+				int whFarm = ResolveFarmId(0, session);
 				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_BEGIN, new byte[0]));
+				if (FriendOpt("farmwarehouse", "1") != "0")
+				{
+					List<int> owned = FarmItemsOf(whFarm);
+					Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_OK, FarmItemListBody(owned)));
+					TlLog.Info("farm warehouse farm=" + whFarm + " rows=" + owned.Count);
+				}
 				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_ALL, TlWriter.Bare(12).U32(0).U32(0).Payload()));
 				return;
 			}
@@ -4567,9 +4586,17 @@ namespace TalesLand
 		}
 
 		/// <summary>
-		/// op 30 body: u32 count + count * 48-byte record. The record is seeded
-		/// exactly the way the client's own default constructor (0x75F190) does
-		/// it - five -1 words then zeros - with the item description in slot 0.
+		/// op 27 / op 30 body: u32 count + count * 48-byte record. The record is
+		/// seeded the way the client's own default constructor (0x75F190) does
+		/// it -- five -1 words at +0x00..+0x10, zeros at +0x18..+0x2C -- and the
+		/// item description goes into slot 0.
+		///
+		/// v38: the id is ALSO written to +0x08. 0x75F1C0 (the client's own
+		/// "is this the row I want" helper) does `cmp [ecx+8], [edx]` and sets
+		/// the bool at +0x0C on a match, so +0x08 is the record's KEY field.
+		/// With it left at -1 the list had no key to match and rendered empty
+		/// even though the row was there. +0x00 is kept as well because it is
+		/// the field the client's own list builder copies into the model.
 		/// </summary>
 		private static byte[] FarmItemListBody(List<int> ids)
 		{
@@ -4578,9 +4605,13 @@ namespace TalesLand
 			w.U32(n);
 			for (int i = 0; i < n; i++)
 			{
-				w.U32((uint)ids[i]);
-				w.U32(0xFFFFFFFFu).U32(0xFFFFFFFFu).U32(0xFFFFFFFFu).U32(0xFFFFFFFFu);
-				w.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);
+				uint id = (uint)ids[i];
+				w.U32(id);                              // +0x00
+				w.U32(0xFFFFFFFFu);                     // +0x04
+				w.U32(id);                              // +0x08  key field
+				w.U32(0);                               // +0x0C  bool
+				w.U32(0xFFFFFFFFu);                     // +0x10
+				w.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);   // +0x14..+0x2C
 			}
 			return w.Payload();
 		}
@@ -5441,6 +5472,76 @@ namespace TalesLand
 			return _farmDiag == 1;
 		}
 
+		// ------------------------------------------------------------------
+		// op 16 header mode. The client validates it at 0x94FE32:
+		//   cmp eax,3 / ja 0x95094D          ; >3 -> bail
+		//   jmp dword ptr [eax*4 + 0x9530CC] ; 0->0x94FE49 1->0x9501E8
+		//                                    ; 2->0x950451 3->0x9506C1
+		// The four cases are four DIFFERENT lists, and the only structural
+		// difference is how many header u32s they read before the row loop:
+		//   mode 0 : 3 common + 2  = 5 words  (mode, A, B, COUNT, C)
+		//   mode 1 : 3 common + 1  = 4 words  (mode, A, B, COUNT)
+		//   mode 2 : 3 common + 1  = 4 words  (mode, A, B, COUNT)
+		//   mode 3 : (not traced yet, same 4-word shape)
+		// The row body is byte-identical in every mode (0x94FEB0 vs 0x950240
+		// vs 0x9504B0 all read u32,u32,str,u8,u8,BOOL*4,u8*3,u32,u32,str,
+		// 0x9314C0 block,u32 nested,*(u8,BOOL,str),BOOL).
+		//
+		// v38: we used to send mode 0 with five words. Mode 0 is NOT the chat
+		// farm list -- the farm window has four separate lists (my farm,
+		// talking/chat farms, popular/piero farms, weekly farms) and the
+		// talking-farm request is op 12 (the one polled every two seconds).
+		// Answering it with mode 0 put our row into the wrong list: the chat
+		// panel stayed empty, and the my-farm panel got a row it never asked
+		// for (name blank, capacity 1/0). The chat list is mode 1.
+		//
+		// friendopt.ini:  farmlistmode=1 (default, chat farm list)
+		//                 farmlistmode=0 (old five-word my-farm form)
+		//                 2 / 3        (popular / weekly, untested)
+		// Read live, so it can be flipped without a restart.
+		// ------------------------------------------------------------------
+		private static int FarmListMode()
+		{
+			int v;
+			if (!int.TryParse(FriendOpt("farmlistmode", "1").Trim(), out v) || v < 0 || v > 3)
+			{
+				return 1;
+			}
+			return v;
+		}
+
+		// A / B are the two words mode 1 hands to the window at vtable+0x3B0
+		// (mode 0 handed them at +0x34/+0x40 instead). Defaults are total=1,
+		// page=0; friendopt.ini farmlistab=<a>,<b> overrides them for testing.
+		private static void FarmListHeader(TlWriter w, int mode, int count)
+		{
+			w.U32((uint)mode);
+			string ab = FriendOpt("farmlistab", "").Trim();
+			int a = count;
+			int b = 0;
+			if (ab.Length > 0)
+			{
+				string[] parts = ab.Split(',');
+				int parsed;
+				if (parts.Length >= 1 && int.TryParse(parts[0].Trim(), out parsed))
+				{
+					a = parsed;
+				}
+				if (parts.Length >= 2 && int.TryParse(parts[1].Trim(), out parsed))
+				{
+					b = parsed;
+				}
+			}
+			w.U32((uint)Math.Max(0, a));
+			w.U32((uint)Math.Max(0, b));
+			w.U32((uint)count);
+			if (mode == 0)
+			{
+				// mode 0 reads one extra word before the loop.
+				w.U32(0);
+			}
+		}
+
 		private static byte[] FarmListRow(int farmUnique, TlDb db, Session session)
 		{
 			string farmName = FarmNameOf(farmUnique, NicknameOf(db, session.AccountId ?? 0));
@@ -5451,12 +5552,9 @@ namespace TalesLand
 			string owner = NicknameOf(db, session.AccountId ?? 0);
 			int max = FarmMaxOf(farmUnique);
 			int occupants = RoomUsers(900000 + GameKindFarm + farmUnique).Count;
+			int mode = FarmListMode();
 			TlWriter w = TlWriter.Bare(256);
-			w.U32(0);                                   // mode 0
-			w.U32(1);                                   // A  total rows
-			w.U32(0);                                   // B
-			w.U32(1);                                   // count
-			w.U32(0);                                   // C
+			FarmListHeader(w, mode, 1);                 // mode + A + B + count (+C for mode 0)
 			w.U32((uint)farmUnique);                    // +0x20
 			w.U32(0);                                   // +0x24
 			w.Ansi(farmName);                           // +0x00  (0x919560 reader)
@@ -5484,11 +5582,13 @@ namespace TalesLand
 			return row;
 		}
 
-		// Empty form of the same reply: mode 0, no rows. Five zero words is what
-		// the reader consumes before it stops at the row loop.
+		// Empty form of the same reply: same mode, zero rows. Only the header
+		// is consumed because the loop count is 0 (0x950236 `jbe`).
 		private static byte[] FarmListEmpty()
 		{
-			return TlWriter.Bare(24).U32(0).U32(0).U32(0).U32(0).U32(0).Payload();
+			TlWriter w = TlWriter.Bare(24);
+			FarmListHeader(w, FarmListMode(), 0);
+			return w.Payload();
 		}
 
 		private static byte[] FarmWrap(int farmOp, byte[] fields)
