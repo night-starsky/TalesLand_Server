@@ -2835,11 +2835,14 @@ namespace TalesLand
 					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " (silent)");
 					return;
 				}
-				// Only the chat-farm tab (mode 1) gets a row from us. Mode 0 is
-				// filled by the client itself: 0x95006E walks its own farm
-				// container (manager+0xa32c) and merges by row+0x20, so pushing
-				// a row there only duplicates the local entry.
-				if (listTab == 1 && selfFarm > 0 && FarmTalkingOf(selfFarm))
+				// Both tabs get the row: mode 1 renders it straight into the
+				// chat list (0x7FB7F0 -> 0x807C30), while mode 0 hands it to
+				// vtable+0x3B0 with arg 0, which returns immediately, but the
+				// merge loop at 0x95006E still copies row+0x24 -> entry+0x44
+				// (map image) and row+0x34 -> entry+0x9C (capacity) into the
+				// client's own my-farm entry. The row is therefore harmless on
+				// tab 0 and useful.
+				if (selfFarm > 0 && FarmTalkingOf(selfFarm))
 				{
 					Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListRow(selfFarm, db, session, listTab)));
 					TlLog.Info("farm list poll " + farmOp + " tab=" + listTab + " farm=" + selfFarm + " -> 1 row");
