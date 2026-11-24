@@ -4361,6 +4361,11 @@ namespace TalesLand
 		private static readonly Dictionary<int, bool> FarmPublicFlags = new Dictionary<int, bool>();
 		private static readonly Dictionary<int, bool> FarmTalkingFlags = new Dictionary<int, bool>();
 		private static readonly Dictionary<int, int> FarmMaxUsers = new Dictionary<int, int>();
+		// Creation time per farm, unix milliseconds. The retail game has no
+		// farm rental at all - the date the farm window shows is the day the
+		// farm was MADE, and it never changes. It used to be recomputed as
+		// now+N days on every login, which is why the date kept moving.
+		private static readonly Dictionary<int, ulong> FarmCreated = new Dictionary<int, ulong>();
 		private static readonly object FarmStateLock = new object();
 		private static bool _farmStateLoaded;
 		private static string _farmStatePath;
@@ -4582,6 +4587,11 @@ namespace TalesLand
 						{
 							FarmMaxUsers[id] = maxUsers;
 						}
+						ulong created;
+						if (f.Length >= 5 && ulong.TryParse(f[4], out created) && created > 0)
+						{
+							FarmCreated[id] = created;
+						}
 					}
 				}
 				catch (Exception ex)
@@ -4596,7 +4606,7 @@ namespace TalesLand
 			try
 			{
 				List<string> lines = new List<string>();
-				lines.Add("# TalesLand farm profile state, id=name|public|talking");
+				lines.Add("# TalesLand farm profile state, id=name|public|talking|max|createdUnixMs");
 				lock (FarmStateLock)
 				{
 					List<int> ids = new List<int>(FarmNames.Keys);
@@ -4623,7 +4633,12 @@ namespace TalesLand
 						{
 							maxUsers = FarmMaxPlayers;
 						}
-						lines.Add(id + "=" + EscapeFarmText(nm) + "|" + (pub ? "1" : "0") + "|" + (talk ? "1" : "0") + "|" + maxUsers);
+						ulong created;
+						if (!FarmCreated.TryGetValue(id, out created))
+						{
+							created = 0;
+						}
+						lines.Add(id + "=" + EscapeFarmText(nm) + "|" + (pub ? "1" : "0") + "|" + (talk ? "1" : "0") + "|" + maxUsers + "|" + created);
 					}
 				}
 				File.WriteAllLines(FarmStatePath, lines.ToArray());
@@ -4762,6 +4777,36 @@ namespace TalesLand
 				FarmMaxUsers[unique] = max;
 			}
 			SaveFarmState();
+		}
+
+		/// <summary>
+		/// Creation timestamp of a farm, unix milliseconds. Stamped on first use
+		/// and then read back from farmstate.ini, so the date the farm window
+		/// shows stays put instead of moving on every login.
+		/// </summary>
+		private static ulong FarmCreatedOf(int unique)
+		{
+			if (unique <= 0)
+			{
+				return 0;
+			}
+			EnsureFarmState();
+			lock (FarmStateLock)
+			{
+				ulong v;
+				if (FarmCreated.TryGetValue(unique, out v) && v > 0)
+				{
+					return v;
+				}
+			}
+			ulong now = (ulong)(DateTime.UtcNow - UnixEpoch).TotalMilliseconds;
+			lock (FarmStateLock)
+			{
+				FarmCreated[unique] = now;
+			}
+			SaveFarmState();
+			TlLog.Info("farm created stamp for " + unique + " = " + now);
+			return now;
 		}
 
 		private static byte[] FarmInfo(int unique, string name)
@@ -5181,10 +5226,22 @@ namespace TalesLand
 				periodA = (ulong)DateTime.UtcNow.AddDays(FarmDays()).ToFileTimeUtc();
 				periodB = periodA;
 			}
+			else if (u64Mode == "created")
+			{
+				// Everything is the creation stamp: no rental at all.
+				periodA = FarmCreatedOf(unique);
+				periodB = periodA;
+			}
 			else
 			{
+				// +0x48 is what MyFarmJoin (0x8059E4) subtracts from "now" and
+				// requires to be positive, so it has to stay in the future or the
+				// client refuses to send op 0. +0x50 is the one the farm window
+				// prints as the farm's date, and in the retail game that date is
+				// the day the farm was made. Keeping them different lets us tell
+				// which slot the window actually reads.
 				periodA = FarmDeadlineUnixMs();
-				periodB = periodA;
+				periodB = FarmCreatedOf(unique);
 			}
 			string farmName = FarmNameOf(unique, name);
 			if (string.IsNullOrEmpty(farmName))
