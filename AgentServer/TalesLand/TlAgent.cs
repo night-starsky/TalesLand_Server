@@ -2804,6 +2804,15 @@ namespace TalesLand
 				// the click always fell through to the ticket dialog. Sent with
 				// silent=true so it only fills the struct and does not fire the
 				// "my farm changed" notification every two seconds.
+				// v39: the body starts with the TAB the player is looking at.
+				//   12 hex=01-00-00-00-0A-07  -> chat farm tab
+				//   12 hex=00-00-00-00-0A-07  -> my farm tab
+				// The client then jumps on that same word at 0x94FE32
+				// (cmp eax,3 / jmp [eax*4+0x9530CC]) and hands it to
+				// vtable+0x3B0 as the FIRST argument, so the reply mode must
+				// echo it. Sending mode 1 unconditionally made the "my farm"
+				// tab parse a chat-farm list and vice versa.
+				int listTab = reader.Remaining >= 4 ? (int)reader.U32() : 0;
 				int selfFarm = ResolveFarmId(0, session);
 				if (selfFarm > 0)
 				{
@@ -2826,14 +2835,18 @@ namespace TalesLand
 					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " (silent)");
 					return;
 				}
-				if (selfFarm > 0 && FarmTalkingOf(selfFarm))
+				// Only the chat-farm tab (mode 1) gets a row from us. Mode 0 is
+				// filled by the client itself: 0x95006E walks its own farm
+				// container (manager+0xa32c) and merges by row+0x20, so pushing
+				// a row there only duplicates the local entry.
+				if (listTab == 1 && selfFarm > 0 && FarmTalkingOf(selfFarm))
 				{
-					Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListRow(selfFarm, db, session)));
-					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " -> 1 row");
+					Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListRow(selfFarm, db, session, listTab)));
+					TlLog.Info("farm list poll " + farmOp + " tab=" + listTab + " farm=" + selfFarm + " -> 1 row");
 					return;
 				}
-				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListEmpty()));
-				TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " -> empty");
+				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListEmpty(listTab)));
+				TlLog.Info("farm list poll " + farmOp + " tab=" + listTab + " farm=" + selfFarm + " -> empty");
 				return;
 			}
 			if (farmOp == 29)
@@ -3073,11 +3086,8 @@ namespace TalesLand
 				SetFarmPublicOf(talkFarm, publicFlag != 0);
 				SetFarmTalkingOf(talkFarm, talkingFlag != 0);
 				SetFarmMaxOf(talkFarm, talkMax);
-				TlWriter ack = TlWriter.Bare(16);
-				ack.U32(0);
-				ack.Bool(talkingFlag != 0);
-				ack.String(talkTitle);
-				Send(stream, link, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE, ack.Payload()));
+				Send(stream, link, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE,
+					FarmTalkingModeBody(talkFarm, publicFlag != 0, talkingFlag != 0, talkTitle)));
 				Send(stream, link, FarmInfo(talkFarm, talkTitle));
 				TlLog.Info("farm talking mode farm=" + talkFarm + " public=" + publicFlag + " talking=" + talkingFlag + " max=" + talkMax + " title='" + talkTitle + "'");
 				return;
@@ -4345,7 +4355,8 @@ namespace TalesLand
 				SetFarmPublicOf(farmUnique, publicFlag != 0);
 				SetFarmTalkingOf(farmUnique, talkingFlag != 0);
 				SetFarmMaxOf(farmUnique, talkMax);
-				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE).U32(0).Bool(talkingFlag != 0).String(title).Payload());
+				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE)
+					.Bytes(FarmTalkingModeBody(farmUnique, publicFlag != 0, talkingFlag != 0, title)).Payload());
 				// Push the authoritative farm struct right after 725. The 725
 				// wrapper only patches the cached name; capacity, public flag and
 				// rental period all live in myFarm, and the in-farm HUD header
@@ -5500,14 +5511,20 @@ namespace TalesLand
 		//                 2 / 3        (popular / weekly, untested)
 		// Read live, so it can be flipped without a restart.
 		// ------------------------------------------------------------------
-		private static int FarmListMode()
+		// v39: the mode is the tab the CLIENT asked for. farmlistmode is now
+		// only an override for experiments (-1 = echo the request word).
+		private static int FarmListMode(int tab)
 		{
 			int v;
-			if (!int.TryParse(FriendOpt("farmlistmode", "1").Trim(), out v) || v < 0 || v > 3)
+			if (!int.TryParse(FriendOpt("farmlistmode", "-1").Trim(), out v) || v < -1 || v > 3)
 			{
-				return 1;
+				v = -1;
 			}
-			return v;
+			if (v >= 0)
+			{
+				return v;
+			}
+			return (tab < 0 || tab > 3) ? 1 : tab;
 		}
 
 		// A / B are the two words mode 1 hands to the window at vtable+0x3B0
@@ -5542,7 +5559,29 @@ namespace TalesLand
 			}
 		}
 
-		private static byte[] FarmListRow(int farmUnique, TlDb db, Session session)
+		// The 0x90-byte row. The WIRE order was read straight out of the client
+		// reader (mode 1, 0x950240..0x9503F8). The STORED offsets differ for
+		// three of the fields, because the parser widens/relocates them:
+		//
+		//   wire #3  string  -> row+0x00  (parsed, never rendered)
+		//   wire #16 block   -> row+0x40 = { u32(from 1 byte) type, u8, u8, str }
+		//                      the block's string lands at row+0x48
+		//
+		// 0x7F9EE0 (row -> UI piece, called from 0x807440 for the 10 visible
+		// slots) reads exactly these three:
+		//
+		//   row+0x48 -> the farm NAME control   (only set when non-empty:
+		//               0x7F9F5D calls string::empty and skips on true)
+		//   row+0x24 -> "map_farm\mapImage\farmMapImage_small%d.png"
+		//   row+0x40 -> CTRFarmTalkRoomPiece::setFarmRoomPiece type index,
+		//               1-based (0x7F9FC5 mov edi,[ebx+0x40] / dec edi) and
+		//               bounds-checked against typeCount; out of range logs
+		//               "%s - cannot set talk type" and drops the piece.
+		//
+		// v38 and earlier put the name in wire slot #3 and left the block at
+		// type 0 with an empty string, i.e. an invalid talk type and a blank
+		// name control. That is the whole "建了聊天农场但列表是空白、名字空、0/0".
+		private static byte[] FarmListRow(int farmUnique, TlDb db, Session session, int tab)
 		{
 			string farmName = FarmNameOf(farmUnique, NicknameOf(db, session.AccountId ?? 0));
 			if (string.IsNullOrEmpty(farmName))
@@ -5552,21 +5591,29 @@ namespace TalesLand
 			string owner = NicknameOf(db, session.AccountId ?? 0);
 			int max = FarmMaxOf(farmUnique);
 			int occupants = RoomUsers(900000 + GameKindFarm + farmUnique).Count;
-			int mode = FarmListMode();
+			int talkType = 1;
+			int.TryParse(FriendOpt("farmtalktype", "1").Trim(), out talkType);
+			if (talkType < 1)
+			{
+				talkType = 1;
+			}
+			int mapType = 0;
+			int.TryParse(FriendOpt("farmmaptype", "0").Trim(), out mapType);
+			int mode = FarmListMode(tab);
 			TlWriter w = TlWriter.Bare(256);
 			FarmListHeader(w, mode, 1);                 // mode + A + B + count (+C for mode 0)
 			w.U32((uint)farmUnique);                    // +0x20
-			w.U32(0);                                   // +0x24
-			w.Ansi(farmName);                           // +0x00  (0x919560 reader)
+			w.U32((uint)Math.Max(0, mapType));          // +0x24 farmMapImage_small%d
+			w.Ansi(farmName);                           // +0x00  (parsed, not rendered)
 			w.U8(FarmPublicOf(farmUnique) ? 1 : 0);     // +0x28
 			w.U8(FarmTalkingOf(farmUnique) ? 1 : 0);    // +0x29
-			w.U8(0).U8(0).U8(0).U8(0);                  // +0x2A..+0x2D
+			w.U8(1).U8(1).U8(1).U8(1);                  // +0x2A..+0x2D talk-type flags
 			w.U8(0).U8(0).U8(0);                        // +0x2E..+0x30
 			w.U32((uint)max);                           // +0x34 capacity
 			w.U32((uint)Math.Max(0, occupants));        // +0x38 occupants
-			w.Ansi(owner);                              // +0x64
-			w.U8(0).U8(0).U8(0);                        // 0x9314C0 block
-			w.Ansi("");                                 //   notice
+			w.Ansi(owner);                              // +0x64 owner
+			w.U8(talkType).U8(FarmPublicOf(farmUnique) ? 1 : 0).U8(FarmTalkingOf(farmUnique) ? 1 : 0);
+			w.Ansi(farmName);                           //   -> row+0x48, the rendered name
 			w.U32(0);                                   // nested count
 			w.U8(0);                                    // +0x3C
 			byte[] row = w.Payload();
@@ -5584,11 +5631,49 @@ namespace TalesLand
 
 		// Empty form of the same reply: same mode, zero rows. Only the header
 		// is consumed because the loop count is 0 (0x950236 `jbe`).
-		private static byte[] FarmListEmpty()
+		private static byte[] FarmListEmpty(int tab)
 		{
 			TlWriter w = TlWriter.Bare(24);
-			FarmListHeader(w, FarmListMode(), 0);
+			FarmListHeader(w, FarmListMode(tab), 0);
 			return w.Payload();
+		}
+
+		// FARM_CHANGE_TALKING_MODE (725) body, proven from the client parser
+		// at 0x95D8B3:
+		//
+		//   0x95D8C2 read u32      -> result      (0 = ok, anything else bails)
+		//   0x95D8E3 read BOOL(1B) -> talking     (0x919540, cmp al,1 / sete)
+		//   0x95D901 call 0x9314C0 -> farmInfo at [ebp-0x5EC]
+		//
+		// and 0x9314C0 (this = &farmInfo, arg = reader) is exactly:
+		//
+		//   read 1 byte -> movzx -> [farmInfo+0x00] as a DWORD  (talk type)
+		//   read 1 byte -> [farmInfo+0x04]                      (public)
+		//   read 1 byte -> [farmInfo+0x05]                      (talking)
+		//   read str    -> [farmInfo+0x08]                      (name)
+		//
+		// 0x95D90D then compares farmInfo+0x08 with the cached name at
+		// [client+0xA8E4] and copies it over when different, which is the
+		// string the farm HUD prints. We used to send only
+		// `u32 + u8 + string`, so the client ate the string's length dword as
+		// the three type bytes and then read a bogus name -> HUD went blank
+		// right after creating a chat farm.
+		private static byte[] FarmTalkingModeBody(int farmUnique, bool isPublic, bool talking, string title)
+		{
+			int talkType = 1;
+			int.TryParse(FriendOpt("farmtalktype", "1").Trim(), out talkType);
+			if (talkType < 1)
+			{
+				talkType = 1;
+			}
+			TlWriter ack = TlWriter.Bare(64);
+			ack.U32(0);
+			ack.U8(talking ? 1 : 0);
+			ack.U8(talkType);
+			ack.U8(isPublic ? 1 : 0);
+			ack.U8(talking ? 1 : 0);
+			ack.Ansi(title ?? "");
+			return ack.Payload();
 		}
 
 		private static byte[] FarmWrap(int farmOp, byte[] fields)
