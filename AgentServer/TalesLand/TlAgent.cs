@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
+using MySql.Data.MySqlClient;
 
 namespace TalesLand
 {
@@ -4787,6 +4788,15 @@ namespace TalesLand
 		/// Creation timestamp of a farm, unix milliseconds. Stamped on first use
 		/// and then read back from farmstate.ini, so the date the farm window
 		/// shows stays put instead of moving on every login.
+		///
+		/// v37: when there is no stamp yet, fall back to the ACCOUNT creation
+		/// date (userinfo.fdInsertTime) instead of "now". The farm is granted
+		/// with the character, so the account date is the closest thing the
+		/// database has to a real farm creation date -- and it means the date
+		/// under my-farm stops looking like "today" on the very first login.
+		/// There is no per-user farm table anywhere in talesland_db (checked:
+		/// only static config tables like tblgamefarminfo / tblfarmitem exist),
+		/// so this is the only historical anchor available.
 		/// </summary>
 		private static ulong FarmCreatedOf(int unique)
 		{
@@ -4803,7 +4813,11 @@ namespace TalesLand
 					return v;
 				}
 			}
-			ulong now = (ulong)(DateTime.UtcNow - UnixEpoch).TotalMilliseconds;
+			ulong now = AccountCreatedOf(unique);
+			if (now == 0)
+			{
+				now = (ulong)(DateTime.UtcNow - UnixEpoch).TotalMilliseconds;
+			}
 			lock (FarmStateLock)
 			{
 				FarmCreated[unique] = now;
@@ -4811,6 +4825,60 @@ namespace TalesLand
 			SaveFarmState();
 			TlLog.Info("farm created stamp for " + unique + " = " + now);
 			return now;
+		}
+
+		private static readonly Dictionary<int, ulong> AccountCreated = new Dictionary<int, ulong>();
+
+		/// <summary>
+		/// userinfo.fdInsertTime as unix milliseconds, cached. 0 when unknown.
+		/// The column holds server-local wall clock time, hence the
+		/// DateTimeKind.Local round trip.
+		/// </summary>
+		private static ulong AccountCreatedOf(int userNum)
+		{
+			if (userNum <= 0)
+			{
+				return 0;
+			}
+			lock (FarmStateLock)
+			{
+				ulong cached;
+				if (AccountCreated.TryGetValue(userNum, out cached))
+				{
+					return cached;
+				}
+			}
+			ulong found = 0;
+			try
+			{
+				using (MySqlConnection c = new MySqlConnection(AgentServer.Conf.Connstr))
+				{
+					c.Open();
+					using (MySqlCommand cmd = new MySqlCommand("SELECT fdInsertTime FROM userinfo WHERE fdUserNum=@n", c))
+					{
+						cmd.Parameters.AddWithValue("@n", userNum);
+						object o = cmd.ExecuteScalar();
+						if (o != null && o != DBNull.Value)
+						{
+							DateTime dt = Convert.ToDateTime(o);
+							if (dt.Year >= 2000 && dt.Year <= 2100)
+							{
+								found = (ulong)new DateTimeOffset(
+									DateTime.SpecifyKind(dt, DateTimeKind.Local)).ToUnixTimeMilliseconds();
+							}
+						}
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("account created date " + userNum + ": " + ex.Message);
+			}
+			lock (FarmStateLock)
+			{
+				AccountCreated[userNum] = found;
+			}
+			return found;
 		}
 
 		private static byte[] FarmInfo(int unique, string name)
