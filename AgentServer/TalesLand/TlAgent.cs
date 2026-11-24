@@ -2804,15 +2804,15 @@ namespace TalesLand
 				// the click always fell through to the ticket dialog. Sent with
 				// silent=true so it only fills the struct and does not fire the
 				// "my farm changed" notification every two seconds.
-				// v39: the body starts with the TAB the player is looking at.
-				//   12 hex=01-00-00-00-0A-07  -> chat farm tab
-				//   12 hex=00-00-00-00-0A-07  -> my farm tab
-				// The client then jumps on that same word at 0x94FE32
-				// (cmp eax,3 / jmp [eax*4+0x9530CC]) and hands it to
-				// vtable+0x3B0 as the FIRST argument, so the reply mode must
-				// echo it. Sending mode 1 unconditionally made the "my farm"
-				// tab parse a chat-farm list and vice versa.
-				int listTab = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				// v40: the request body is NOT a tab index. Every poll in the
+				// v39 session logged the same shape:
+				//   12 rem=6 hex=00-00-00-00-0A-01  ..  -0A-07
+				// i.e. u32(0) + u8 0x0A + u8 sequence counter. The leading u32
+				// is 0 in all 127 polls (1 only occasionally in an older run),
+				// so echoing it made us answer mode 0 forever and the chat
+				// list was never filled at all. The poll asks for the chat
+				// farm list, so answer mode 1 unconditionally.
+				int listTab = 1;
 				int selfFarm = ResolveFarmId(0, session);
 				if (selfFarm > 0)
 				{
@@ -3068,31 +3068,55 @@ namespace TalesLand
 			}
 			if (farmOp == 724)
 			{
-				// FARM_CHANGE_TALKING_MODE_REQ: U32 farmId, U8 public, U8 talking, U16 maxUsers, String title.
-				// Reply FARM_CHANGE_TALKING_MODE (725): U32 result(0) + Bool + String name.
-				// Kept here as well because the farm envelope is still a valid carrier;
-				// the live client actually sends it through the room envelope (513),
-				// which HandleRoom now covers.
+				// FARM_CHANGE_TALKING_MODE_REQ (724). Layout taken straight out of
+				// the client's own writer, 0x935D00:
+				//   write U8  0xFF + U16 0x0201        -> farm envelope 513
+				//   write U8  0xFF + U16 0x02D4        -> op 724
+				//   write U32 farmUnique               (935DE9 push 4 / 935DF4 store)
+				//   write U8  talking                  (935DFB..935E1E:
+				//          mov al,[arg1] / cmp al,0 / mov byte 1 / jne / mov byte 0)
+				//   call 0x931A40(&farmInfo, writer)   -> U8 f0, U8 f4, U8 f5, STR name
+				// 0x931A40 is the exact mirror of the 725 reader 0x9314C0, so the
+				// three trailing bytes are farmInfo+0x00 / +0x04 / +0x05.
+				//
+				// Real captures (v39 session, rem=21):
+				//   04-00-00-00 | 01 | 01 14 00 | 09 00 00 00 "0000test2"   create
+				//   04-00-00-00 | 00 | 01 01 01 | 09 00 00 00 "0000test2"   close
+				//   04-00-00-00 | 00 | 01 00 01 | 09 00 00 00 "0000test2"   close (2)
+				// The OLD code read byte 5 as public and byte 6 as talking. Byte 6
+				// is 0x01 in every single sample, so "talking" never went back to 0
+				// and the chat farm could never be closed. Byte 5 is the flag.
+				//
+				// f4 carries the user-count the player picked (0x14 = 20 on create,
+				// 0x01 / 0x00 on close where the dialog is no longer used), so it is
+				// only accepted while it is a sane capacity. f5 is left alone: it is
+				// 0 on create and 1 on close, i.e. NOT the farm's public/locked bit,
+				// and overwriting the stored public flag with it made the farm
+				// render with a padlock.
 				int talkFarm = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : farmId, session);
-				int publicFlag = reader.Remaining >= 1 ? reader.U8() : 1;
 				int talkingFlag = reader.Remaining >= 1 ? reader.U8() : 1;
-				int talkMax = reader.Remaining >= 2 ? reader.U16() : FarmMaxPlayers;
+				int typeByte = reader.Remaining >= 1 ? reader.U8() : 1;
+				int maxByte = reader.Remaining >= 1 ? reader.U8() : 0;
+				int tailByte = reader.Remaining >= 1 ? reader.U8() : 0;
 				string talkTitle = reader.Remaining >= 4 ? reader.String() : name;
-				if (talkMax < 2 || talkMax > FarmMaxPlayers)
+				int talkMax = FarmMaxOf(talkFarm);
+				if (maxByte >= 2 && maxByte <= FarmMaxPlayers)
 				{
-					talkMax = FarmMaxPlayers;
+					talkMax = maxByte;
 				}
 				if (!string.IsNullOrEmpty(talkTitle))
 				{
 					SetFarmNameOf(talkFarm, talkTitle);
 				}
-				SetFarmPublicOf(talkFarm, publicFlag != 0);
 				SetFarmTalkingOf(talkFarm, talkingFlag != 0);
 				SetFarmMaxOf(talkFarm, talkMax);
 				Send(stream, link, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE,
-					FarmTalkingModeBody(talkFarm, publicFlag != 0, talkingFlag != 0, talkTitle)));
+					FarmTalkingModeBody(talkFarm, FarmPublicOf(talkFarm), talkingFlag != 0, talkTitle)));
 				Send(stream, link, FarmInfo(talkFarm, talkTitle));
-				TlLog.Info("farm talking mode farm=" + talkFarm + " public=" + publicFlag + " talking=" + talkingFlag + " max=" + talkMax + " title='" + talkTitle + "'");
+				TlLog.Info("farm talking mode farm=" + talkFarm + " talking=" + talkingFlag
+					+ " type=" + typeByte + " maxByte=" + maxByte + " tail=" + tailByte
+					+ " -> max=" + talkMax + " public=" + (FarmPublicOf(talkFarm) ? 1 : 0)
+					+ " title='" + talkTitle + "'");
 				return;
 			}
 			TlLog.Info("unhandled farm opcode " + farmOp + " bytes=" + reader.Remaining + " hex=" + Hex(reader));
@@ -4330,18 +4354,25 @@ namespace TalesLand
 			{
 				TlLog.Info("FARMREQ(513) 724 rem=" + reader.Remaining + " hex=" + reader.PeekHex(64));
 				// 724 -> 725. "Create / toggle talking farm".
-				// Request : U32 farmUnique + U8 public + U8 talking + U16 maxUsers + String title
-				// Reply   : bare opcode 725, U32 result + U8 talking + String name
+				// Request (client writer 0x935D00, see the copy of this comment in
+				// HandleFarm): U32 farmUnique, U8 talking, U8 type, U8 maxUsers,
+				// U8 tail, String title. Byte 5 is the on/off switch -- byte 6 is
+				// hard-wired to 1 by the client and reading it as "talking" made
+				// the chat farm impossible to close.
+				// Reply   : bare opcode 725, U32 result + U8 talking + U8 type +
+				//           U8 public + U8 talking + String name (0x9314C0 layout).
 				// Client wrapper 0x59EF40: result == 0 runs the success UI, result == 0xC0
 				// shows FAILED_FARM_CHANGE_FARM_TALKING, any other value is ignored.
 				int farmUnique = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : 0, session);
-				int publicFlag = reader.Remaining >= 1 ? reader.U8() : 1;
 				int talkingFlag = reader.Remaining >= 1 ? reader.U8() : 1;
-				int talkMax = reader.Remaining >= 2 ? reader.U16() : FarmMaxPlayers;
+				int typeByte = reader.Remaining >= 1 ? reader.U8() : 1;
+				int maxByte = reader.Remaining >= 1 ? reader.U8() : 0;
+				int tailByte = reader.Remaining >= 1 ? reader.U8() : 0;
 				string title = reader.Remaining >= 4 ? reader.String() : "";
-				if (talkMax < 2 || talkMax > FarmMaxPlayers)
+				int talkMax = FarmMaxOf(farmUnique);
+				if (maxByte >= 2 && maxByte <= FarmMaxPlayers)
 				{
-					talkMax = FarmMaxPlayers;
+					talkMax = maxByte;
 				}
 				if (title.Length > 0)
 				{
@@ -4355,17 +4386,19 @@ namespace TalesLand
 					TlCharacter talker = Current(db, session);
 					title = FarmNameOf(farmUnique, talker != null ? talker.Nickname : "");
 				}
-				SetFarmPublicOf(farmUnique, publicFlag != 0);
 				SetFarmTalkingOf(farmUnique, talkingFlag != 0);
 				SetFarmMaxOf(farmUnique, talkMax);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE)
-					.Bytes(FarmTalkingModeBody(farmUnique, publicFlag != 0, talkingFlag != 0, title)).Payload());
+					.Bytes(FarmTalkingModeBody(farmUnique, FarmPublicOf(farmUnique), talkingFlag != 0, title)).Payload());
 				// Push the authoritative farm struct right after 725. The 725
 				// wrapper only patches the cached name; capacity, public flag and
 				// rental period all live in myFarm, and the in-farm HUD header
 				// ("名前 / 人数") reads it from there.
 				Send(stream, link, FarmInfo(farmUnique, title));
-				TlLog.Info("farm talking farm=" + farmUnique + " public=" + publicFlag + " talking=" + talkingFlag + " max=" + talkMax + " title='" + title + "'");
+				TlLog.Info("farm talking farm=" + farmUnique + " talking=" + talkingFlag
+					+ " type=" + typeByte + " maxByte=" + maxByte + " tail=" + tailByte
+					+ " -> max=" + talkMax + " public=" + (FarmPublicOf(farmUnique) ? 1 : 0)
+					+ " title='" + title + "'");
 				return;
 			}
 			if (sub == (int)TlAgentPacket.UNK_549)
@@ -5434,10 +5467,20 @@ namespace TalesLand
 			// kind of text as a nickname, and a CJK farm name used to arrive as
 			// question marks. Both writers emit the same u32 length prefix, so
 			// pure-ASCII names are byte-identical.
+			// v40: the last two U32s used to be 0/0. They are the farm struct's
+			// +0x5C and +0x60 (0x919A0B / 0x919A18), i.e. capacity and the live
+			// occupant count -- the two numbers the in-farm header prints as
+			// "人数 X/Y". Sending 0 made the header read "1/0". The bool at
+			// +0x59 right after the public flag is the talking state, the same
+			// switch 725 reports, so the header can tell an open chat farm from
+			// a closed one without waiting for the next list poll.
+			int farmCap = FarmMaxOf(unique);
+			int farmUsers = RoomUsers(900000 + GameKindFarm + unique).Count;
 			w.U32(unique).U32(0).U32(0).U32(FarmMapType)
 			 .Ansi(farmName).Ansi("")
 			 .U64(periodA).U64(periodB)
-			 .Bool(isPublic).Bool(false).U32(0).U32(0);
+			 .Bool(isPublic).Bool(FarmTalkingOf(unique))
+			 .U32((uint)farmCap).U32((uint)Math.Max(0, farmUsers));
 		}
 
 		// 334 sub = 16, the chat-farm / my-farm list, parsed at 0x94FDED.
