@@ -2719,6 +2719,18 @@ namespace TalesLand
 				//                 farmjoinpopup=1 (old behaviour, box every entry)
 				bool joinPopup = FriendOpt("farmjoinpopup", "0") == "1";
 				Send(stream, link, FarmInfo(wantFarm, farmTitle, !joinPopup));
+				// Replay the stored farm objects. The client rebuilds its item
+				// list from op 30, so without this a purchase looked gone the
+				// moment the server restarted even though farmitems.ini held it.
+				if (FriendOpt("farmitems", "1") != "0")
+				{
+					List<int> stored = FarmItemsOf(wantFarm);
+					if (stored.Count > 0)
+					{
+						Send(stream, link, FarmWrap(30, FarmItemListBody(stored)));
+						TlLog.Info("farm items replay " + stored.Count + " row(s) for farm " + wantFarm);
+					}
+				}
 				TlLog.Info("farm join index " + (session.GameIndex ?? 0));
 				return;
 			}
@@ -2810,17 +2822,14 @@ namespace TalesLand
 					TlLog.Info("farm place " + placeIds.Count + " item(s) ignored (farmplace=0)");
 					return;
 				}
-				TlWriter placed = TlWriter.Bare(4 + placeIds.Count * 48);
-				placed.U32(placeIds.Count);
-				foreach (int itemDesc in placeIds)
-				{
-					placed.U32((uint)itemDesc);
-					placed.U32(0xFFFFFFFFu).U32(0xFFFFFFFFu).U32(0xFFFFFFFFu).U32(0xFFFFFFFFu);
-					placed.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);
-				}
-				Send(stream, link, FarmWrap(30, placed.Payload()));
+				// The request carries the full list the client now holds, so this
+				// replaces what we stored. That keeps a restart consistent and
+				// never double-counts a re-sent request.
+				SetFarmItemsOf(farmId, placeIds);
+				Send(stream, link, FarmWrap(30, FarmItemListBody(placeIds)));
 				TlLog.Info("farm place -> op30 rows=" + placeIds.Count
-					+ " ids=" + string.Join(",", placeIds.ConvertAll(v => v.ToString()).ToArray()));
+					+ " ids=" + string.Join(",", placeIds.ConvertAll(v => v.ToString()).ToArray())
+					+ " (saved to farmitems.ini)");
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_REQ)
@@ -4366,6 +4375,165 @@ namespace TalesLand
 				}
 				return _farmStatePath;
 			}
+		}
+
+		// ------------------------------------------------------------------
+		// Farm items placed through op 29, mirrored to farmitems.ini.
+		//
+		// The client sends the FULL list of objects it currently holds in the
+		// farm (op 29: u32 count + count * u32 itemDescNum), so every request
+		// replaces the stored list rather than appending to it. Without this
+		// file a purchase was gone after a server restart - which is exactly
+		// what "買った物が保存されない" looked like.
+		//
+		// friendopt.ini:  farmitems=1 (default) replay the list on farm entry
+		//                 farmitems=0 store only, never push it
+		// The replay is behind a switch because the 48-byte record shape is
+		// still partly inferred; storing is harmless either way.
+		// ------------------------------------------------------------------
+		private static readonly Dictionary<int, List<int>> FarmItems = new Dictionary<int, List<int>>();
+		private static readonly object FarmItemsLock = new object();
+		private static string _farmItemsPath;
+		private static bool _farmItemsLoaded;
+
+		private static string FarmItemsPath
+		{
+			get
+			{
+				if (_farmItemsPath == null)
+				{
+					_farmItemsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "farmitems.ini");
+				}
+				return _farmItemsPath;
+			}
+		}
+
+		private static void EnsureFarmItems()
+		{
+			if (_farmItemsLoaded)
+			{
+				return;
+			}
+			lock (FarmItemsLock)
+			{
+				if (_farmItemsLoaded)
+				{
+					return;
+				}
+				_farmItemsLoaded = true;
+				try
+				{
+					string path = FarmItemsPath;
+					if (!File.Exists(path))
+					{
+						return;
+					}
+					foreach (string raw in File.ReadAllLines(path))
+					{
+						string line = raw.Trim();
+						if (line.Length == 0 || line[0] == '#')
+						{
+							continue;
+						}
+						int eq = line.IndexOf('=');
+						if (eq <= 0)
+						{
+							continue;
+						}
+						int id;
+						if (!int.TryParse(line.Substring(0, eq).Trim(), out id) || id <= 0)
+						{
+							continue;
+						}
+						List<int> items = new List<int>();
+						foreach (string part in line.Substring(eq + 1).Split(','))
+						{
+							int v;
+							if (int.TryParse(part.Trim(), out v) && v > 0)
+							{
+								items.Add(v);
+							}
+						}
+						FarmItems[id] = items;
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("farm items load failed: " + ex.Message);
+				}
+			}
+		}
+
+		private static void SaveFarmItems()
+		{
+			try
+			{
+				lock (FarmItemsLock)
+				{
+					List<string> lines = new List<string>();
+					lines.Add("# TalesLand farm items, id=itemDesc,itemDesc,...");
+					foreach (KeyValuePair<int, List<int>> row in FarmItems)
+					{
+						if (row.Value == null || row.Value.Count == 0)
+						{
+							continue;
+						}
+						lines.Add(row.Key + "=" + string.Join(",", row.Value.ConvertAll(v => v.ToString()).ToArray()));
+					}
+					File.WriteAllLines(FarmItemsPath, lines.ToArray());
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm items save failed: " + ex.Message);
+			}
+		}
+
+		private static void SetFarmItemsOf(int farmId, List<int> items)
+		{
+			if (farmId <= 0)
+			{
+				return;
+			}
+			EnsureFarmItems();
+			lock (FarmItemsLock)
+			{
+				FarmItems[farmId] = items == null ? new List<int>() : new List<int>(items);
+			}
+			SaveFarmItems();
+		}
+
+		private static List<int> FarmItemsOf(int farmId)
+		{
+			EnsureFarmItems();
+			lock (FarmItemsLock)
+			{
+				List<int> v;
+				if (FarmItems.TryGetValue(farmId, out v) && v != null)
+				{
+					return new List<int>(v);
+				}
+			}
+			return new List<int>();
+		}
+
+		/// <summary>
+		/// op 30 body: u32 count + count * 48-byte record. The record is seeded
+		/// exactly the way the client's own default constructor (0x75F190) does
+		/// it - five -1 words then zeros - with the item description in slot 0.
+		/// </summary>
+		private static byte[] FarmItemListBody(List<int> ids)
+		{
+			int n = ids == null ? 0 : ids.Count;
+			TlWriter w = TlWriter.Bare(4 + n * 48);
+			w.U32(n);
+			for (int i = 0; i < n; i++)
+			{
+				w.U32((uint)ids[i]);
+				w.U32(0xFFFFFFFFu).U32(0xFFFFFFFFu).U32(0xFFFFFFFFu).U32(0xFFFFFFFFu);
+				w.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);
+			}
+			return w.Payload();
 		}
 
 		private static void EnsureFarmState()
