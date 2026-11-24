@@ -5424,6 +5424,23 @@ namespace TalesLand
 		//   0x94FFC5 u32   nested count
 		//   nested x (u8, BOOL, STR)
 		//   0x950040 BOOL  +0x3C
+		// friendopt.ini: farmdiag=1 -> dump the exact bytes of the two farm
+		// blocks the client actually renders from (op 16 list row and the
+		// 0x64 farm struct inside the 111 card). Off by default: the list row
+		// is polled every two seconds, so the row hex is only logged when it
+		// CHANGES.
+		private static int _farmDiag = -1;
+		private static string _lastListRowHex;
+
+		private static bool FarmDiag()
+		{
+			if (_farmDiag < 0)
+			{
+				_farmDiag = FriendOpt("farmdiag", "0").Trim() == "1" ? 1 : 0;
+			}
+			return _farmDiag == 1;
+		}
+
 		private static byte[] FarmListRow(int farmUnique, TlDb db, Session session)
 		{
 			string farmName = FarmNameOf(farmUnique, NicknameOf(db, session.AccountId ?? 0));
@@ -5454,7 +5471,17 @@ namespace TalesLand
 			w.Ansi("");                                 //   notice
 			w.U32(0);                                   // nested count
 			w.U8(0);                                    // +0x3C
-			return w.Payload();
+			byte[] row = w.Payload();
+			if (FarmDiag())
+			{
+				string hex = HexOf(row, 0, row.Length);
+				if (hex != _lastListRowHex)
+				{
+					_lastListRowHex = hex;
+					TlLog.Info("farm list row len=" + row.Length + " hex=" + hex);
+				}
+			}
+			return row;
 		}
 
 		// Empty form of the same reply: mode 0, no rows. Five zero words is what
@@ -6271,18 +6298,27 @@ namespace TalesLand
 			int cardFarm = ch != null ? ch.Id : 0;
 			string cardFarmName = FarmNameOf(cardFarm, shown);
 			ulong cardDeadline = FarmDeadlineUnixMs();
-			w.U32(cardFarm);                           // +0x00 farmUniqueNum
-			w.U32(0);                                  // +0x04
-			w.U32(0);                                  // +0x08
-			w.U32(FarmMapType);                        // +0x0C map type
-			w.Ansi(cardFarmName);                      // +0x10 farm name
-			w.Ansi("");                                // +0x2C notice
-			w.U64(cardDeadline);                       // +0x48 period start
-			w.U64(cardDeadline);                       // +0x50 period end
-			w.Bool(FarmPublicOf(cardFarm));            // +0x58 public
-			w.U8(0);                                   // +0x59
-			w.U32(0);                                  // +0x5C
-			w.U32(0);                                  // +0x60
+			TlWriter fb = TlWriter.Bare(0x64);
+			fb.U32(cardFarm);                          // +0x00 farmUniqueNum
+			fb.U32(0);                                 // +0x04
+			fb.U32(0);                                 // +0x08
+			fb.U32(FarmMapType);                       // +0x0C map type
+			fb.Ansi(cardFarmName);                     // +0x10 farm name
+			fb.Ansi("");                               // +0x2C notice
+			fb.U64(cardDeadline);                      // +0x48 period start
+			fb.U64(cardDeadline);                      // +0x50 period end
+			fb.Bool(FarmPublicOf(cardFarm));           // +0x58 public
+			fb.U8(0);                                  // +0x59
+			fb.U32(0);                                 // +0x5C
+			fb.U32(0);                                 // +0x60
+			byte[] farmBlock = fb.Payload();
+			if (FarmDiag())
+			{
+				TlLog.Info("card farm block farm=" + cardFarm + " name='" + cardFarmName
+					+ "' deadline=" + cardDeadline + " len=" + farmBlock.Length
+					+ " hex=" + HexOf(farmBlock, 0, farmBlock.Length));
+			}
+			w.Bytes(farmBlock);
 			// Profile flag + body.
 			//
 			// The 111 parser reads this at 0x955271 and branches on it:
