@@ -80,25 +80,44 @@ namespace TalesLand
 		// year ~60000 and killed the profile card (v22/v24 crash). now+30d is a
 		// plain near-future timestamp and survives formatting.
 		//
-		// friendopt.ini:  farmdays=30   (1..3650, default 30)
+		// The retail game never sold a "farm ticket": a farm was permanent once
+		// created. Every "period expired / buy a farm ticket" popup in this build
+		// is therefore a side effect of the number we put in the struct, not of
+		// any real rental rule.
+		//
+		// friendopt.ini:  farmdays=0   (default) permanent, deadline = 2099-12-31
+		//                 farmdays=30  rolling rental, deadline = now + N days
+		// Rolling is what made the date in the farm window change on every
+		// re-login, so permanent is the default now.
 		private static int FarmDays()
 		{
 			int parsed;
-			if (int.TryParse(FriendOpt("farmdays", "30").Trim(), out parsed)
-				&& parsed > 0 && parsed <= 3650)
+			if (int.TryParse(FriendOpt("farmdays", "0").Trim(), out parsed)
+				&& parsed >= 0 && parsed <= 3650)
 			{
 				return parsed;
 			}
-			return 30;
+			return 0;
 		}
 
+		// 2099-12-31 00:00 UTC as unix milliseconds. Comfortably in the future for
+		// every comparison the client makes, and small enough that it is still a
+		// sane signed 64-bit value.
+		private const ulong FarmPermanentUnixMs = 4102358400000UL;
+
 		/// <summary>
-		/// Farm rental deadline = now + farmdays, in unix milliseconds.
-		/// This is what myFarm+0x48 (manager+0xA920) must hold.
+		/// Farm rental deadline in unix milliseconds - the unit client 0x805720
+		/// (MyFarmJoin) compares against its own 64-bit clock. This is what
+		/// myFarm+0x48 (manager+0xA920) must hold.
 		/// </summary>
 		private static ulong FarmDeadlineUnixMs()
 		{
-			return (ulong)(DateTime.UtcNow.AddDays(FarmDays()) - UnixEpoch).TotalMilliseconds;
+			int days = FarmDays();
+			if (days <= 0)
+			{
+				return FarmPermanentUnixMs;
+			}
+			return (ulong)(DateTime.UtcNow.AddDays(days) - UnixEpoch).TotalMilliseconds;
 		}
 
 		private static readonly DateTime UnixEpoch =
@@ -2693,10 +2712,12 @@ namespace TalesLand
 				// The last argument is "silent": false fires the client's "my farm
 				// changed" notify (vtable +0x5F8), which the window renders as
 				// MSG_CREATE_FARM_OK - 「ファームを作成するのに成功しました。」.
-				// That is the popup that shows up just for walking into a farm.
-				// friendopt.ini:  farmjoinpopup=1 (default, current behaviour)
-				//                 farmjoinpopup=0 (silent, no "farm created" box)
-				bool joinPopup = FriendOpt("farmjoinpopup", "1") != "0";
+				// That is the popup that showed up on every single farm entry, so
+				// silent is the default now. The struct is still filled either
+				// way; only the notification is suppressed.
+				// friendopt.ini:  farmjoinpopup=0 (default, silent, no box)
+				//                 farmjoinpopup=1 (old behaviour, box every entry)
+				bool joinPopup = FriendOpt("farmjoinpopup", "0") == "1";
 				Send(stream, link, FarmInfo(wantFarm, farmTitle, !joinPopup));
 				TlLog.Info("farm join index " + (session.GameIndex ?? 0));
 				return;
@@ -2732,28 +2753,74 @@ namespace TalesLand
 				{
 					Send(stream, link, FarmInfo(selfFarm, FarmNameOf(selfFarm, name), true));
 				}
-				// friendopt.ini:  farmlist=0 (default, silent) | 1 (send the list)
+				// friendopt.ini:  farmlist=auto (default) answer every poll
+				//                 farmlist=1            same, forced
+				//                 farmlist=0            stay silent (pre-v36)
 				//
-				// The park-clown dialog (gui\lobby\farm_pierofarmdlg.gui) only has
-				// static placeholders - FarmName, TotalVisite "123456789",
-				// NumUsers "20/20" - so with no op 16 it looks fine while holding
-				// no data at all, and MyFarmJoin then works off uninitialised
-				// state. The op 16 reader at 0x94FDED is mapped far enough to
-				// build one row, so this is offered as a switch rather than the
-				// default: a malformed list would be re-sent on every two-second
-				// poll and would break farm entry outright.
-				if (!ReplyEmptyFarmList && FriendOpt("farmlist", "0") != "1")
+				// The reply is now actually built: the row layout was read out of
+				// the client reader at 0x94FDED and matches FarmListRow field for
+				// field, so the chat-farm list has real data instead of being
+				// left to the client's own 725 side effect. With no chat farm
+				// open an EMPTY list is sent, which is also what makes the
+				// "close chat farm" button work: after 724 talking=0 the next
+				// poll clears the row instead of leaving a stale one behind.
+				string listMode = FriendOpt("farmlist", "auto").Trim().ToLowerInvariant();
+				if (listMode == "0")
 				{
-					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " (list left to the client, myFarm refreshed)");
+					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " (silent)");
 					return;
 				}
-				if (selfFarm > 0 && FriendOpt("farmlist", "0") == "1")
+				if (selfFarm > 0 && FarmTalkingOf(selfFarm))
 				{
 					Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListRow(selfFarm, db, session)));
-					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " -> 1 row sent");
+					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " -> 1 row");
 					return;
 				}
-				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, TlWriter.Bare(24).U32(0).U32(0).U32(0).U32(0).U32(0).Payload()));
+				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListEmpty()));
+				TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " -> empty");
+				return;
+			}
+			if (farmOp == 29)
+			{
+				// FARM_PLACE_FARM_ITEM_REQ (client -> server): U32 count, then
+				// count * U32 itemDescNum.  This is what the farm shop emits the
+				// instant a purchase completes - the money is already gone by
+				// then, which is why leaving the shop without an answer showed
+				// 「購買をあきらめますか」: the client was still waiting.
+				//
+				// Reply is op 30, read at 0x9511A6:
+				//   0x9511B2 vtbl+0xC u32  -> count
+				//   0x9511FB vtbl+0xC 0x30 -> 48-byte item record, `count` times
+				//   0x95122B [farmUI+0x684](vector) -> replace the farm item list
+				// There is no result word - the count is the first field.
+				//
+				// The 48-byte record is seeded the way the client's own default
+				// constructor (0x75F190) does it: five -1 words then zeros, with
+				// the item description in the first slot. friendopt.ini:
+				//   farmplace=1 (default) answer op 30
+				//   farmplace=0 stay silent (pre-v36 behaviour)
+				int placeCount = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				List<int> placeIds = new List<int>();
+				for (int i = 0; i < placeCount && reader.Remaining >= 4; i++)
+				{
+					placeIds.Add((int)reader.U32());
+				}
+				if (FriendOpt("farmplace", "1") == "0")
+				{
+					TlLog.Info("farm place " + placeIds.Count + " item(s) ignored (farmplace=0)");
+					return;
+				}
+				TlWriter placed = TlWriter.Bare(4 + placeIds.Count * 48);
+				placed.U32(placeIds.Count);
+				foreach (int itemDesc in placeIds)
+				{
+					placed.U32((uint)itemDesc);
+					placed.U32(0xFFFFFFFFu).U32(0xFFFFFFFFu).U32(0xFFFFFFFFu).U32(0xFFFFFFFFu);
+					placed.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);
+				}
+				Send(stream, link, FarmWrap(30, placed.Payload()));
+				TlLog.Info("farm place -> op30 rows=" + placeIds.Count
+					+ " ids=" + string.Join(",", placeIds.ConvertAll(v => v.ToString()).ToArray()));
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_REQ)
@@ -4952,13 +5019,28 @@ namespace TalesLand
 				periodB = periodA;
 			}
 			string farmName = FarmNameOf(unique, name);
+			if (string.IsNullOrEmpty(farmName))
+			{
+				// An EMPTY farm name is not cosmetic: client 0x8059D4 tests
+				// [manager+0xA8E8] (farm struct +0x10) before it ever looks at the
+				// deadline, and jumps straight to the "period expired" branch when
+				// it is empty. That is the buy-a-farm-ticket popup that appeared
+				// after creating a chat farm (the 725 echo blanked the name), and
+				// it stayed until the name came back. Never send an empty name.
+				farmName = unique > 0 ? ("Farm" + unique) : "Farm";
+				TlLog.Warn("farm name missing for " + unique + " -> '" + farmName + "'");
+			}
 			bool isPublic = FarmPublicOf(unique);
 			TlLog.Info("farm period mode=" + u64Mode
 				+ " farm=" + unique
 				+ " a=" + periodA + " b=" + periodB
 				+ " days=" + FarmDays());
+			// Ansi (Big5) instead of String (Latin1): the farm name is the same
+			// kind of text as a nickname, and a CJK farm name used to arrive as
+			// question marks. Both writers emit the same u32 length prefix, so
+			// pure-ASCII names are byte-identical.
 			w.U32(unique).U32(0).U32(0).U32(FarmMapType)
-			 .String(farmName).String("")
+			 .Ansi(farmName).Ansi("")
 			 .U64(periodA).U64(periodB)
 			 .Bool(isPublic).Bool(false).U32(0).U32(0);
 		}
@@ -4995,8 +5077,13 @@ namespace TalesLand
 		private static byte[] FarmListRow(int farmUnique, TlDb db, Session session)
 		{
 			string farmName = FarmNameOf(farmUnique, NicknameOf(db, session.AccountId ?? 0));
+			if (string.IsNullOrEmpty(farmName))
+			{
+				farmName = farmUnique > 0 ? ("Farm" + farmUnique) : "Farm";
+			}
 			string owner = NicknameOf(db, session.AccountId ?? 0);
 			int max = FarmMaxOf(farmUnique);
+			int occupants = RoomUsers(900000 + GameKindFarm + farmUnique).Count;
 			TlWriter w = TlWriter.Bare(256);
 			w.U32(0);                                   // mode 0
 			w.U32(1);                                   // A  total rows
@@ -5005,19 +5092,26 @@ namespace TalesLand
 			w.U32(0);                                   // C
 			w.U32((uint)farmUnique);                    // +0x20
 			w.U32(0);                                   // +0x24
-			w.String(farmName);                         // +0x00
+			w.Ansi(farmName);                           // +0x00  (0x919560 reader)
 			w.U8(FarmPublicOf(farmUnique) ? 1 : 0);     // +0x28
 			w.U8(FarmTalkingOf(farmUnique) ? 1 : 0);    // +0x29
 			w.U8(0).U8(0).U8(0).U8(0);                  // +0x2A..+0x2D
 			w.U8(0).U8(0).U8(0);                        // +0x2E..+0x30
 			w.U32((uint)max);                           // +0x34 capacity
-			w.U32(1);                                   // +0x38 occupants
-			w.String(owner);                            // +0x64
+			w.U32((uint)Math.Max(0, occupants));        // +0x38 occupants
+			w.Ansi(owner);                              // +0x64
 			w.U8(0).U8(0).U8(0);                        // 0x9314C0 block
-			w.String("");                               //   notice
+			w.Ansi("");                                 //   notice
 			w.U32(0);                                   // nested count
 			w.U8(0);                                    // +0x3C
 			return w.Payload();
+		}
+
+		// Empty form of the same reply: mode 0, no rows. Five zero words is what
+		// the reader consumes before it stops at the row loop.
+		private static byte[] FarmListEmpty()
+		{
+			return TlWriter.Bare(24).U32(0).U32(0).U32(0).U32(0).U32(0).Payload();
 		}
 
 		private static byte[] FarmWrap(int farmOp, byte[] fields)
@@ -5724,22 +5818,32 @@ namespace TalesLand
 			w.U32(0).U32(0).U32(0);                    // obj+0x160..0x168
 			w.U64((ulong)Math.Max(0, nowMs));          // obj+0x170  last logout
 			w.U32(0).U32(0);                           // obj+0x1F0 / 0x1F4
-			// USERINFO block at obj+0xF8 - the piece that was missing.
-			w.U32(ch != null ? ch.Id : 0);             // user number
-			w.U32(0);
-			w.U32(0);
-			w.U32(0);
-			w.Ansi(shown);                             // nickname
-			w.Ansi("");                                // guild
-			// Two u64 timestamps land in USERINFO +0x88 / +0x90. They used to be
-			// 0, and the window rendered 座席時間 as 1970年01月01日 09時00分 - the
-			// client is JST, so epoch zero prints as 09:00. See NowUnixMs().
-			w.U64((ulong)Math.Max(0, nowMs));          // USERINFO +0x88
-			w.U64((ulong)Math.Max(0, nowMs));          // USERINFO +0x90
-			w.U8(0);
-			w.U8(0);
-			w.U32(0);
-			w.U32(0);
+			// USERINFO block at obj+0xF8 - this is the 0x64-byte FARM struct that
+			// 0x919970 deserializes (same reader as 334 sub 18), NOT a free-form
+			// user block. Its members are the ones WriteFarm documents:
+			//   +0x00 farmUniqueNum / +0x10 name / +0x2C notice
+			//   +0x48 period start / +0x50 period end / +0x58 public flag
+			//
+			// This is the field the TalesBook "go to farm" button reads. It used
+			// to be filled with `nowMs`, which is 0 whenever cardtime=zero (the
+			// default), so the card printed 農場利用期限 1970年01月01日 09時00分
+			// and the button answered ファーム利用期限が満了しました - while
+			// entering by nickname worked, because that path never looks here.
+			int cardFarm = ch != null ? ch.Id : 0;
+			string cardFarmName = FarmNameOf(cardFarm, shown);
+			ulong cardDeadline = FarmDeadlineUnixMs();
+			w.U32(cardFarm);                           // +0x00 farmUniqueNum
+			w.U32(0);                                  // +0x04
+			w.U32(0);                                  // +0x08
+			w.U32(FarmMapType);                        // +0x0C map type
+			w.Ansi(cardFarmName);                      // +0x10 farm name
+			w.Ansi("");                                // +0x2C notice
+			w.U64(cardDeadline);                       // +0x48 period start
+			w.U64(cardDeadline);                       // +0x50 period end
+			w.Bool(FarmPublicOf(cardFarm));            // +0x58 public
+			w.U8(0);                                   // +0x59
+			w.U32(0);                                  // +0x5C
+			w.U32(0);                                  // +0x60
 			// Profile flag + body.
 			//
 			// The 111 parser reads this at 0x955271 and branches on it:
