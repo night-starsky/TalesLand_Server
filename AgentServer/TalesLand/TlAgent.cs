@@ -173,7 +173,11 @@ namespace TalesLand
 		private const int EnterRoomPassword = 7;
 		private const int LicenseStartFailed = 84;
 		private const int HellEntryLicense = 1;
-		private const int StarterLeaseDays = 30;
+		// Lease applied when an item description carries no fdLeaseDays of its
+		// own. It used to be 30, which silently expired every "permanent" grant
+		// after a month (that is where the 110 dead rows in tblavataruser came
+		// from). 100 years = permanent in practice.
+		private const int StarterLeaseDays = 36500;
 
 		private static readonly object SendLock = new object();
 		private static readonly List<Live> Lives = new List<Live>();
@@ -5202,13 +5206,20 @@ namespace TalesLand
 			// never emitted op 0. v31 fills BOTH u64s with now+N days, which is
 			// a live period no matter which of the two the client reads.
 			//
-			//   farmu64=now    -> both u64 = now + farmdays, unix ms  (default, v31)
+			//   farmu64=created -> both u64 = farm creation stamp  (DEFAULT, v37)
+			//   farmu64=now    -> both u64 = now + farmdays, unix ms  (v31 default)
 			//   farmu64=start  -> 2026-01-01 + 2099-12-31 FILETIME (16:59 behaviour)
 			//   farmu64=end    -> both u64 = 2099-12-31 FILETIME   (old experiment)
 			//   farmu64=ft     -> both u64 = now + farmdays, FILETIME (fallback)
 			//
-			// Flip it in friendopt.ini; no restart needed.
-			string u64Mode = FriendOpt("farmu64", "now").Trim().ToLowerInvariant();
+			// v37 moved the default to "created": once CheckFarmPeirod is 0 the
+			// client skips the 0x8059E4..0x805A00 comparison entirely
+			// (0x8059CE `test ebx,ebx / je 0x805A55`), so +0x48 no longer has to
+			// sit in the future. Both slots can then carry the creation stamp,
+			// which is what the retail farm list prints under 【マイファーム】.
+			// If a build ever re-enables the check, set farmu64=now in
+			// friendopt.ini to put the deadline back (no rebuild needed).
+			string u64Mode = FriendOpt("farmu64", "created").Trim().ToLowerInvariant();
 			ulong periodA;
 			ulong periodB;
 			if (u64Mode == "start")
@@ -5466,8 +5477,15 @@ namespace TalesLand
 		private static ulong ItemDeadline(Session session, int days)
 		{
 			ulong anchor = session.ClockAnchor != 0 ? session.ClockAnchor : (ulong)DateTime.UtcNow.ToFileTimeUtc();
-			int span = days > 0 ? days : StarterLeaseDays;
-			return anchor + (ulong)span * 86400000UL;
+			if (days <= 0)
+			{
+				// An item whose description carries no lease is permanent. It used
+				// to fall back to StarterLeaseDays (30), so every such item died a
+				// month after it was granted - which is exactly how the 110 expired
+				// rows in tblavataruser were produced.
+				return anchor + PermanentLeaseMs;
+			}
+			return anchor + (ulong)days * 86400000UL;
 		}
 
 		// ---- client clock --------------------------------------------------
@@ -5544,19 +5562,48 @@ namespace TalesLand
 			w.U64(0);                                        // +0x50 guildNum
 		}
 
+		// 100 years, in milliseconds. "Permanent" for every practical purpose,
+		// still small enough that anchor + it cannot overflow a ulong FILETIME.
+		private const ulong PermanentLeaseMs = 36500UL * 86400000UL;
+
+		private static int _itemLeaseStrict = -1;
+
+		private static bool ItemLeaseStrict()
+		{
+			if (_itemLeaseStrict < 0)
+			{
+				_itemLeaseStrict = FriendOpt("itemlease", "keep").Trim().ToLowerInvariant() == "strict" ? 1 : 0;
+			}
+			return _itemLeaseStrict == 1;
+		}
+
 		private static ulong ItemDeadlineFromExpire(Session session, long expireUnix)
 		{
 			ulong anchor = session.ClockAnchor != 0 ? session.ClockAnchor : (ulong)DateTime.UtcNow.ToFileTimeUtc();
 			if (expireUnix <= 0)
 			{
-				return anchor + (ulong)StarterLeaseDays * 86400000UL;
+				// No expiry in the DB means the item is permanent. It used to be
+				// turned into "now + 30 days", which quietly re-expired every
+				// permanent item a month later.
+				return anchor + PermanentLeaseMs;
 			}
 			DateTime clockAt = session.ClockAtUtc == default(DateTime) ? DateTime.UtcNow : session.ClockAtUtc;
 			long elapsed = new DateTimeOffset(DateTime.SpecifyKind(clockAt, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
 			long remain = expireUnix * 1000L - elapsed;
 			if (remain < 1000L)
 			{
-				remain = 1000L;
+				// The stored expiry is already in the past. tblavataruser and
+				// tblavatarusercharacter both hold rows stamped 2026-10-09 with
+				// a 30 day lease, i.e. 2026-11-08 - long gone - and the old code
+				// clamped the remainder to one second, so the client painted
+				// 「使用期限已満了」 over 110 items the moment the player logged in.
+				//
+				// Those leases were written by this server's own defaults, not
+				// bought by the player, so the default is to keep them rather
+				// than delete them. friendopt.ini:
+				//   itemlease=keep   (default) already-expired rows become permanent
+				//   itemlease=strict really expire them (one second, then gone)
+				remain = ItemLeaseStrict() ? 1000L : (long)PermanentLeaseMs;
 			}
 			return anchor + (ulong)remain;
 		}
@@ -5706,10 +5753,17 @@ namespace TalesLand
 			// and the client hung at LOADING right after, so the default is
 			// now "keep" = send exactly what the DB holds (v28 behaviour).
 			//
-			// friendopt.ini:  farmperiod=keep -> do not inject (default, v28)
-			//                 farmperiod=0    -> force CheckFarmPeirod=0
+			// friendopt.ini:  farmperiod=0    -> force CheckFarmPeirod=0  (DEFAULT, v37)
 			//                 farmperiod=1    -> force CheckFarmPeirod=1
-			string period = FriendOpt("farmperiod", "keep").Trim().ToLowerInvariant();
+			//                 farmperiod=keep -> send exactly what the DB holds
+			//
+			// v37: the default flipped from "keep" to "0" because the packet
+			// format bug above meant the value NEVER reached the client anyway.
+			// With the type word fixed, 0 now really does disable the check,
+			// which is what makes a farm permanent and removes the
+			// MSG_CREATE_FARM_OK popup (see 0x8053C6: `cmp eax,1 / jne` --
+			// the popup only fires when CheckFarmPeirod == 1).
+			string period = FriendOpt("farmperiod", "0").Trim().ToLowerInvariant();
 			bool inject = period == "0" || period == "1";
 			List<KeyValuePair<string, string>> rows = new List<KeyValuePair<string, string>>();
 			bool hasPeriod = false;
@@ -5731,12 +5785,45 @@ namespace TalesLand
 			{
 				rows.Add(new KeyValuePair<string, string>("CheckFarmPeirod", period));
 			}
+			// ------------------------------------------------------------------
+			// v37: EVERY ENTRY NEEDS A LEADING U32 TYPE WORD.
+			//
+			// Client parse site is the vtable method at 0x953500 (reached from
+			// the login packet dispatcher, not the farm table 0x952F40). Its
+			// loop is:
+			//
+			//   0x954379  read U32              -> count
+			//   0x9543C0  read U32              -> entry TYPE
+			//   0x9543D7  read STRING (0x919560)-> key
+			//   0x9543E5  read STRING (0x919560)-> value
+			//   0x9543F0  switch (type)
+			//             1 -> 0x4044F0 map[key] = value   (at +0x1EFB0)
+			//             2 -> 0x4044F0 map[key] = value
+			//             3 -> 0x40E9C0 find + 0x403C00 insert
+			//             other -> ignored
+			//
+			// We used to write count + (key,value) with NO type word, so the
+			// client read the key's own u32 length prefix as the type (a huge
+			// number, never 1/2/3 -> entry dropped) and then re-synchronised
+			// two bytes into the string. Every single setting was garbage, the
+			// "GetUserSystemInfo" lookup at 0x9542D9 always fell back to its
+			// default, and any key we tried to inject was silently discarded.
+			// That is the real reason v29's CheckFarmPeirod=0 "hung at
+			// LOADING": the injected row changed the byte count, so the
+			// desynchronised reader walked further into the packet.
+			//
+			// Type 1 is the plain string-map assignment and is what the retail
+			// AgentServer sent (WriteBIG5Fixed_shortSize pair preceded by the
+			// type word).
+			// ------------------------------------------------------------------
 			TlWriter w = new TlWriter((int)TlAgentPacket.SERVER_SETTING_INFO).U32(rows.Count);
 			foreach (KeyValuePair<string, string> row in rows)
 			{
+				w.U32(1);
 				w.String(row.Key).String(row.Value ?? "");
 			}
-			TlLog.Info("server settings " + rows.Count + " rows, farmperiod=" + period);
+			TlLog.Info("server settings " + rows.Count + " rows, farmperiod=" + period
+				+ " periodSent=" + (inject ? period : "db"));
 			return w.Payload();
 		}
 
@@ -5988,10 +6075,16 @@ namespace TalesLand
 			//   18:26 build -> ... 16-00-00-00 | 00 x N | now | 0 |
 			//                   now | FF FF FF FF FF FF FF FF      -> disconnect
 			// So this is now a hot switch, default = the 16:30 behaviour.
-			//   cardtime=zero (default) timestamps off, sentinel off
-			//   cardtime=safe           timestamps on,  sentinel off
+			//   cardtime=safe (default) timestamps on,  sentinel off
+			//   cardtime=zero           timestamps off, sentinel off
 			//   cardtime=full           timestamps on,  sentinel on  (crashes)
-			string cardTime = FriendOpt("cardtime", "zero");
+			//
+			// "zero" was the default only because v26 blamed the timestamps for a
+			// crash. The real culprit was the +0x20 sentinel (ulong.MaxValue, which
+			// the window formats as year ~60056); "safe" keeps that at 0 and fills
+			// every other timestamp, so the card no longer prints 1970 while still
+			// opening cleanly.
+			string cardTime = FriendOpt("cardtime", "safe");
 			long nowMs = cardTime == "zero" ? 0L : NowUnixMs();
 			bool sentinel = cardTime == "full";
 			TlWriter w = TlWriter.Bare(320);
