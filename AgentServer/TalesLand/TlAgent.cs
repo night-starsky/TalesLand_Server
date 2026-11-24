@@ -14,6 +14,44 @@ namespace TalesLand
 	/// </summary>
 	public static class TlAgentHost
 	{
+		// ==================================================================
+		// FROZEN v37 -- 农场三条 + 1970 三条，用户双开实测通过（2026-11-24）
+		//
+		// 实测证据（运行目录 Logs，会话 20261124_221309）：
+		//   server settings 12 rows, farmperiod=0 periodSent=0
+		//   farm created stamp for 3 = 1794727915000  (= 2026-11-15 15:31:55)
+		//   farm period mode=created farm=3 a=1794727915000 b=1794727915000
+		//   farm join req farm=3 ... self=1            <- +0x48 在过去也能进
+		//   farm items replay 2 row(s) for farm 4
+		//
+		// 冻结的三条：
+		//   1) 「农场已经制作成功」弹窗每次进农场都弹
+		//      -> 根因：ServerSetting 包每条少了 U32 TYPE，客户端整包丢弃，
+		//         CheckFarmPeirod 永远吃 default "1"；而 0x8053C6 就是
+		//         `cmp eax,1 / jne` 控制 MSG_CREATE_FARM_OK 的唯一条件。
+		//      -> 守卫：ServerSettings() 里每条必须写 w.U32(1)；
+		//         farmperiod 必须下发 0。
+		//   2) 【我的农场】显示的不是农场生成日期
+		//      -> 根因：+0x48 被当成租期闸门填了未来值。
+		//      -> 守卫：CheckFarmPeirod=0 时 0x8059CE 直接跳过 0x8059E4 那段
+		//         64 位比较，所以 +0x48 可以填过去；WriteFarm 用
+		//         farmu64=created，两个 u64 都填 FarmCreatedOf()。
+		//         生成日期优先取 userinfo.fdInsertTime（账号创建日）。
+		//   3) 道具显示「使用期限已満了」/ 日期 1970年01月01日 09時00分
+		//      -> 根因：DB 里 110 行真的过期了（旧默认 30 天租期），旧代码
+		//         把负剩余钳到 1000ms，客户端立刻画过期；且 cardtime=zero
+		//         让资料卡时间字段真的是 0。
+		//      -> 守卫：StarterLeaseDays=36500、ItemDeadlineFromExpire 对
+		//         expire<=0 和已过期都给永久、cardtime 默认 safe。
+		//
+		// 回退开关（只改 friendopt.ini，不用重编）：
+		//   进不去农场   -> farmu64=now
+		//   弹窗又出现   -> farmperiod=1
+		//   真要回收过期 -> itemlease=strict
+		// ★ 不要再给 ServerSettings 去掉那个 U32 TYPE，那会让整包设置失效，
+		//   连带把上面三条全部打回原形（v29「卡 LOADING」就是它引起的）。
+		// ==================================================================
+
 		private const int Seed = 0x5eed1234;
 		private const int FarmMapType = 1;
 		private const int FarmMaxPlayers = 20;
@@ -178,6 +216,7 @@ namespace TalesLand
 		// own. It used to be 30, which silently expired every "permanent" grant
 		// after a month (that is where the 110 dead rows in tblavataruser came
 		// from). 100 years = permanent in practice.
+		// FROZEN v37 -- 不要改回 30，改回去会重新产生大批过期道具。
 		private const int StarterLeaseDays = 36500;
 
 		private static readonly object SendLock = new object();
@@ -4789,6 +4828,11 @@ namespace TalesLand
 		/// and then read back from farmstate.ini, so the date the farm window
 		/// shows stays put instead of moving on every login.
 		///
+		/// FROZEN v37 -- 农场生成日期的唯一来源。优先 userinfo.fdInsertTime
+		/// （账号创建日），没有才用 now。实测 test 号 = 1794727915000
+		/// = 2026-11-15 15:31:55，与 fdInsertTime 一致，且已冻结进
+		/// farmstate.ini 第 5 段，重登不会再变。
+		///
 		/// v37: when there is no stamp yet, fall back to the ACCOUNT creation
 		/// date (userinfo.fdInsertTime) instead of "now". The farm is granted
 		/// with the character, so the account date is the closest thing the
@@ -4817,8 +4861,7 @@ namespace TalesLand
 			if (now == 0)
 			{
 				now = (ulong)(DateTime.UtcNow - UnixEpoch).TotalMilliseconds;
-			}
-			lock (FarmStateLock)
+			}			lock (FarmStateLock)
 			{
 				FarmCreated[unique] = now;
 			}
@@ -5287,6 +5330,9 @@ namespace TalesLand
 			// which is what the retail farm list prints under 【マイファーム】.
 			// If a build ever re-enables the check, set farmu64=now in
 			// friendopt.ini to put the deadline back (no rebuild needed).
+			// FROZEN v37 -- 默认必须是 created：CheckFarmPeirod=0 时客户端
+			// 0x8059CE 直接跳过期限比较，两个 u64 就是纯展示字段，
+			// 填生成日期才能让【我的农场】显示农场生成日。
 			string u64Mode = FriendOpt("farmu64", "created").Trim().ToLowerInvariant();
 			ulong periodA;
 			ulong periodB;
@@ -5632,6 +5678,8 @@ namespace TalesLand
 
 		// 100 years, in milliseconds. "Permanent" for every practical purpose,
 		// still small enough that anchor + it cannot overflow a ulong FILETIME.
+		//
+		// FROZEN v37 -- 道具期限修复的一部分，不要调回 30 天。
 		private const ulong PermanentLeaseMs = 36500UL * 86400000UL;
 
 		private static int _itemLeaseStrict = -1;
@@ -5887,6 +5935,8 @@ namespace TalesLand
 			TlWriter w = new TlWriter((int)TlAgentPacket.SERVER_SETTING_INFO).U32(rows.Count);
 			foreach (KeyValuePair<string, string> row in rows)
 			{
+				// FROZEN v37 -- 这个 U32 是每条的 TYPE 字段，删了整包设置就废了。
+				// 客户端 0x9543C0 先读它再读 key/value，switch(type) 只认 1/2/3。
 				w.U32(1);
 				w.String(row.Key).String(row.Value ?? "");
 			}
@@ -6152,6 +6202,9 @@ namespace TalesLand
 			// the window formats as year ~60056); "safe" keeps that at 0 and fills
 			// every other timestamp, so the card no longer prints 1970 while still
 			// opening cleanly.
+			// FROZEN v37 -- 默认必须是 safe。zero 会让资料卡时间字段真的是 0，
+			// 客户端按 unix 毫秒格式化就成了「1970年01月01日 09時00分」。
+			// full 会在 +0x20 写 ulong.MaxValue 导致闪退（v22/v24 的真凶）。
 			string cardTime = FriendOpt("cardtime", "safe");
 			long nowMs = cardTime == "zero" ? 0L : NowUnixMs();
 			bool sentinel = cardTime == "full";
