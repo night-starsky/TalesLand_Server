@@ -172,6 +172,43 @@ namespace TalesLand
 		//   进农场时拿 joinExtra 比对、不符回 ENTER_ROOM_ACK result 63。
 		// ==================================================================
 
+		// ==================================================================
+		// FROZEN v45 -- friendopt.ini 收缩：10 个键的【键】+【值】全部固化进源码，
+		//               ini 里对应行已删除（2026-11-25 23:40）
+		//
+		// 目的：整理 friendopt.ini 时不可能再误删到这 10 项。它们的值现在
+		// 就是代码里的字面量，改 ini 不再有任何影响。
+		//
+		// ★ 下面这 10 个键**已经从 friendopt.ini 删掉**，不要再往 ini 里加回来。
+		//   在 ini 里写同名键是无效的，只会让人误以为还能调。
+		//
+		// ---- 农场期限 / 时区（这两个是真正硬编码，FriendOpt 调用已移除）----
+		//   farmdays  = 0     永久。见 FarmDays()
+		//   tzoffset  = 0     不偏移。见 TzOffsetMs()
+		//
+		// ---- 以下 8 个是「默认参数即固化值」，FriendOpt 调用保留但 ini 行已删 ----
+		//   删掉 ini 行后走的就是代码默认参数，值与原先的 ini 完全一致，
+		//   行为零变化，只是失去了热切换能力（这是本次的目的）。
+		//
+		//   cardtime     = "safe"     L6794  资料卡时间填真实值、哨兵用 0
+		//                                     （full 会让客户端闪退：ulong.MaxValue
+		//                                      被格式化成公元 6 万年）
+		//   itemlease    = "keep"     L6277  已过期道具当永久，不盖「使用期限已満了」
+		//   farmu64      = "created"  L5667  农场结构体两个 u64 都填生成日期
+		//   farmperiod   = "0"        L6468  下发 CheckFarmPeirod=0
+		//                                     （=1 会每次进农场弹「农场制作成功」）
+		//   farmlistmode = "-1"       L5818  op16 header 自动选模式（必须 mode 1）
+		//   farmtalktype = "1"        L5894/L6002  聊天农场类型字节
+		//   farmmaptype  = "0"        L5900  农场地图类型
+		//   farmroommax  = "auto"     L6122  房间人数上限自动（农场容量 20）
+		//
+		// ★ 反过来：下面这些键**仍然在 friendopt.ini 里**，仍然是热切换，
+		//   不要误以为也固化了 ——
+		//   group / listrows / rowgroup / rowflag / farmticket / farmjoinpopup /
+		//   farmlist / farmplace / farmitems / charlist / sendlog / uinick /
+		//   farmcard / grouplist / gname1 / gname2 / farmbook / farmdiag
+		// ==================================================================
+
 		private const int Seed = 0x5eed1234;
 		private const int FarmMapType = 1;
 		private const int FarmMaxPlayers = 20;
@@ -244,18 +281,21 @@ namespace TalesLand
 		// is therefore a side effect of the number we put in the struct, not of
 		// any real rental rule.
 		//
-		// friendopt.ini:  farmdays=0   (default) permanent, deadline = 2099-12-31
-		//                 farmdays=30  rolling rental, deadline = now + N days
-		// Rolling is what made the date in the farm window change on every
-		// re-login, so permanent is the default now.
+		// FROZEN v45 -- farmdays 已固化进源码，friendopt.ini 里的 farmdays 键
+		//               已删除（2026-11-25 23:40）。
+		//
+		// 固化值 = 0（永久）。农场窗口的「到期日」位置显示的是农场生成日期，
+		// 生成日期记在 farmstate.ini 第 5 段，第一次见到该农场时写入，之后永不变。
+		//
+		// ★ 不要再把这个值做成可配置。非 0 就是「滚动租期 now + N 天」，
+		//   那正是「每次重登农场窗口日期都变」的原因。原版从 2007/2008 上线起
+		//   就没有「农场使用券」，农场建好即永久。
+		//
+		// 要恢复热切换：把下面那行 return 0 换回
+		//   int.TryParse(FriendOpt("farmdays", "0").Trim(), out parsed)
+		//   && parsed >= 0 && parsed <= 3650 ? parsed : 0
 		private static int FarmDays()
 		{
-			int parsed;
-			if (int.TryParse(FriendOpt("farmdays", "0").Trim(), out parsed)
-				&& parsed >= 0 && parsed <= 3650)
-			{
-				return parsed;
-			}
 			return 0;
 		}
 
@@ -6152,16 +6192,19 @@ namespace TalesLand
 		// milliseconds. Sending 0 is what produced every 1970 in the profile;
 		// the fix is to actually fill the fields, not to shift them.
 		//
-		// If a field still looks shifted after that, calibrate it in one place
-		// instead of editing each packet:
-		//     friendopt.ini:  tzoffset=<milliseconds>
-		//   -3600000   -> every displayed time one hour earlier
-		//   +3600000   -> one hour later
-		//   -32400000  -> nine hours earlier
+		// FROZEN v45 -- tzoffset 已固化进源码，friendopt.ini 里的 tzoffset 键
+		//               已删除（2026-11-25 23:40）。
+		//
+		// 固化值 = 0（不做任何偏移）。客户端是 JST(UTC+9)，它要的就是
+		// 【真实 unix 毫秒】，所以 0 是正确的；所有 1970 都是因为字段没填，
+		// 不是时区问题。
+		//
+		// ★ 这个值一旦非 0，会静默偏移**每一个回包里的每一个时间戳**
+		//   （资料卡 / 农场 / 聊天 / 好友上线时间全都受影响），而且极难溯源。
+		//   真要校时，改下面这一处，不要在别处逐包加偏移。
 		private static long TzOffsetMs()
 		{
-			long v;
-			return long.TryParse(FriendOpt("tzoffset", "0"), out v) ? v : 0L;
+			return 0L;
 		}
 
 		private static long NowUnixMs()
