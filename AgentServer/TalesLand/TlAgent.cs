@@ -1493,7 +1493,7 @@ namespace TalesLand
 				// 724 toggle sends, so their HUD flips back to 「チャット室OFF」
 				// immediately instead of on the next poll.
 				SendRoomNotes(NotesFor(still, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE,
-					FarmTalkingModeBody(farmUnique, FarmPublicOf(farmUnique), false, farmName))));
+					FarmTalkingModeBody(farmUnique, FarmMaxOf(farmUnique), false, farmName))));
 				SendRoomNotes(NotesFor(still, FarmInfo(farmUnique, farmName, true)));
 			}
 			TlLog.Info("chat farm " + farmUnique + " auto-closed: owner " + userNum
@@ -3187,7 +3187,7 @@ namespace TalesLand
 				SetFarmTalkingOf(talkFarm, talkingFlag != 0);
 				SetFarmMaxOf(talkFarm, talkMax);
 				Send(stream, link, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE,
-					FarmTalkingModeBody(talkFarm, FarmPublicOf(talkFarm), talkingFlag != 0, talkTitle)));
+					FarmTalkingModeBody(talkFarm, talkMax, talkingFlag != 0, talkTitle)));
 				Send(stream, link, FarmInfo(talkFarm, talkTitle));
 				TlLog.Info("farm talking mode farm=" + talkFarm + " talking=" + talkingFlag
 					+ " type=" + typeByte + " maxByte=" + maxByte + " tail=" + tailByte
@@ -4465,7 +4465,7 @@ namespace TalesLand
 				SetFarmTalkingOf(farmUnique, talkingFlag != 0);
 				SetFarmMaxOf(farmUnique, talkMax);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE)
-					.Bytes(FarmTalkingModeBody(farmUnique, FarmPublicOf(farmUnique), talkingFlag != 0, title)).Payload());
+					.Bytes(FarmTalkingModeBody(farmUnique, talkMax, talkingFlag != 0, title)).Payload());
 				// Push the authoritative farm struct right after 725. The 725
 				// wrapper only patches the cached name; capacity, public flag and
 				// rental period all live in myFarm, and the in-farm HUD header
@@ -5784,8 +5784,8 @@ namespace TalesLand
 		// and 0x9314C0 (this = &farmInfo, arg = reader) is exactly:
 		//
 		//   read 1 byte -> movzx -> [farmInfo+0x00] as a DWORD  (talk type)
-		//   read 1 byte -> [farmInfo+0x04]                      (public)
-		//   read 1 byte -> [farmInfo+0x05]                      (talking)
+		//   read 1 byte -> [farmInfo+0x04]                      (MAX USERS)
+		//   read 1 byte -> [farmInfo+0x05]                      (unused by the HUD)
 		//   read str    -> [farmInfo+0x08]                      (name)
 		//
 		// 0x95D90D then compares farmInfo+0x08 with the cached name at
@@ -5794,7 +5794,27 @@ namespace TalesLand
 		// `u32 + u8 + string`, so the client ate the string's length dword as
 		// the three type bytes and then read a bogus name -> HUD went blank
 		// right after creating a chat farm.
-		private static byte[] FarmTalkingModeBody(int farmUnique, bool isPublic, bool talking, string title)
+		//
+		// v42: byte +0x04 is the user limit, NOT the public flag. Proof chain:
+		//   0x59EF40 (725 callback) -> 0x5B4C50(this+0x14, talking, &farmInfo)
+		//     0x5B4C50: [obj+0x171]=talking  [obj+0x180]=farmInfo[0] (dword)
+		//               [obj+0x184]=farmInfo[4]  [obj+0x185]=farmInfo[5]
+		//   0x59EF40 -> call [singleton(0x9012F0 = 0xC9ED00).vtable+0x15C]
+		//     vtable 0xB55A08 +0x15C = 0x8F7CB0 = "add ecx,0xC0C / jmp 0x8EF380"
+		//   0x8EF380:
+		//     0x8EF40D mov cl,[cache+0x171]        ; talking
+		//     0x8EF415 je 0x8EF42A                 ; off -> default branch
+		//     0x8EF417 mov ecx,[cache+0x180]       ; talk type, must be non-zero
+		//     0x8EF421 movzx ecx, byte[cache+0x184]; <== MAX USERS when on
+		//     0x8EF42A movzx ecx, byte[farmMgr+0xA428] / sub ecx,2   ; 20-2=18
+		//     0x8EF444 (vec[+0x78]-vec[+0x74])/4   ; current users
+		//     0x8EF452 push 0xB54E64 = "<color=fefb1d>%d</color>/%d"
+		//     0x8EF46B call [edx+0xc]              ; set the HUD text
+		// So when the talking farm is on the HUD max is EXACTLY farmInfo+0x04.
+		// We used to put the public flag there, which is 1 -> the HUD printed
+		// "1/1" instead of "1/20". The off-state "…/18" is the client's own
+		// `farmCapacity - 2` and is not driven by any packet.
+		private static byte[] FarmTalkingModeBody(int farmUnique, int maxUsers, bool talking, string title)
 		{
 			int talkType = 1;
 			int.TryParse(FriendOpt("farmtalktype", "1").Trim(), out talkType);
@@ -5802,11 +5822,15 @@ namespace TalesLand
 			{
 				talkType = 1;
 			}
+			if (maxUsers < 2 || maxUsers > FarmMaxPlayers)
+			{
+				maxUsers = FarmMaxOf(farmUnique);
+			}
 			TlWriter ack = TlWriter.Bare(64);
 			ack.U32(0);
 			ack.U8(talking ? 1 : 0);
 			ack.U8(talkType);
-			ack.U8(isPublic ? 1 : 0);
+			ack.U8(maxUsers);
 			ack.U8(talking ? 1 : 0);
 			ack.Ansi(title ?? "");
 			return ack.Payload();
