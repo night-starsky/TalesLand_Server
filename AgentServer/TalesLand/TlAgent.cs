@@ -129,6 +129,49 @@ namespace TalesLand
 		//   全 exe 里 0xCBDFE8 没有任何写入，不由包驱动，改服务端无效。
 		// ==================================================================
 
+		// ==================================================================
+		// FROZEN v44 -- 农场名称 / 公开状态 / 按昵称进农场，用户实测通过
+		//                （2026-11-25 23:10）
+		//
+		// 用户验收的七条里，以下四条在这里冻结（聊天农场那三条在 FROZEN v42）：
+		//
+		// [1] 可以设置农场名称
+		//     op720（走 513 房间信封，不是 333）-> op721：
+		//       U32 result + U32 farmUnique + String name
+		//     客户端 0x95D7B6 只在 result == 0 **且** farmUnique 等于自己的
+		//     农场号时才采用新名字，所以两个字段必须原样回显。
+		//     落盘：SetFarmNameOf -> farmstate.ini 的 id=name|public|talking|max|created
+		//     回完 721 还要补一条 FarmInfo，否则 HUD / 大厅农场块还是旧名字。
+		//     守卫：HandleRoom 的 sub == 720 分支；空名或 >20 字回 result 1。
+		//
+		// [2] 可以以玩家昵称 / 编号进农场
+		//     op52 -> op53 / op54 -> op55：
+		//       U32 result(0=找到) + U32 uniqueNum + U8 public
+		//     **首个 result 字是必需的**：客户端 0x950ED1 先读 4 字节跟 0 比
+		//     （0x950ED4）再读后两个字段；少了它客户端会把 uniqueNum 当错误码
+		//     直接丢掉结果 —— 表现就是「回车没反应」。
+		//
+		// [3] 进农场后显示对方最后设置的农场名
+		//     进农场 op0 里 `farmTitle = FarmNameOf(owner.Id, ownerNick)` 当房间
+		//     标题。以前直接用昵称，改名后离开再进就变回昵称。
+		//     实证：farmstate.ini 里 3=0002test / 4=0000test2 就是最后设的名字。
+		//
+		// [4] 农场不再默认上锁
+		//     FarmPublicOf 查不到记录时 return true（默认公开）。
+		//     op722 里 password 为空 -> public=1；非空 -> public=0。
+		//
+		// ★★★ 已知缺口，不要当成已修 ★★★
+		//   农场密码本体**没有落盘，也没有校验**：
+		//     - op722 只保存 public 标志，password 字符串读完就丢
+		//       （日志里只有 pwlen=N，没有密码值）
+		//     - farmstate.ini 的格式 id=name|public|talking|max|created 没有密码段
+		//     - 进农场 op0 的 joinExtra（锁房对话框填的那个字）只打日志，不校验
+		//   所以「农场密码可以保存为最后设置的」目前只是客户端 Farm_MakeRoom
+		//   输入框的本地缓存：重启客户端就没了，而且设了密码的农场服务端并不
+		//   拦人（任何人发 op0 都能进）。要做真，需要：密码写进 farmstate.ini、
+		//   进农场时拿 joinExtra 比对、不符回 ENTER_ROOM_ACK result 63。
+		// ==================================================================
+
 		private const int Seed = 0x5eed1234;
 		private const int FarmMapType = 1;
 		private const int FarmMaxPlayers = 20;
@@ -2877,6 +2920,8 @@ namespace TalesLand
 				// Using the raw nickname made a renamed farm look like it had reverted
 				// every time the player left and re-entered.
 				string farmTitle = FarmNameOf(owner.Id, ownerNick);
+				// FROZEN v44 -- 这里必须用 FarmNameOf，不能直接用 ownerNick：
+				// 用昵称的话改名后离开再进就变回昵称（"别人的农场名不显示最后设置的"）。
 				if (farmId > 0)
 				{
 					SendRoomNotes(TakeSeat(farmId));
@@ -4478,6 +4523,8 @@ namespace TalesLand
 					TlLog.Info("farm rename rejected len=" + newName.Length);
 					return;
 				}
+				// FROZEN v44 -- 721 必须回 result + farmUnique + name 三段，
+				// 客户端 0x95D7B6 两个条件都满足才采用新名字。
 				SetFarmNameOf(farmUnique, newName);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_FARM_NAME).U32(0).U32(farmUnique).String(newName).Payload());
 				// Keep the client's myFarm block (334 sub 18) in step with the new
@@ -4499,6 +4546,8 @@ namespace TalesLand
 				int farmUnique = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : 0, session);
 				string password = reader.Remaining >= 4 ? reader.String() : "";
 				bool isPublic = password.Length == 0;
+				// FROZEN v44 -- 这里只记 public 标志，password 本体【没有落盘】。
+				// 见文件顶部 FROZEN v44 的「已知缺口」，不要误以为密码已实现。
 				SetFarmPublicOf(farmUnique, isPublic);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.FARM_CHANGE_PUBLIC_MODE_FAILED).U32(0).U32(farmUnique).Bool(isPublic).Payload());
 				// Refresh myFarm so the padlock state survives leaving the farm.
@@ -4993,6 +5042,8 @@ namespace TalesLand
 			return true;
 		}
 
+		// FROZEN v44 -- 上面那个 return true 就是「农场不再默认上锁」：
+		// farmstate.ini 里没有这个农场时默认 public。
 		private static void SetFarmPublicOf(int unique, bool isPublic)
 		{
 			if (unique <= 0)
