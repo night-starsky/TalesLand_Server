@@ -422,7 +422,11 @@ namespace TalesLand
 				}
 				if (gone > 0)
 				{
+					// Resolve the room first: TakeSeat() deletes the seat, and a farm
+					// owner dropping the socket has to close their talking farm too.
+					int goneRoom = RoomOf(gone);
 					SendRoomNotes(TakeSeat(gone));
+					CloseChatFarmOnLeave(goneRoom, gone);
 				}
 			}
 		}
@@ -1426,6 +1430,74 @@ namespace TalesLand
 			result.Self.Add(new TlWriter((int)TlAgentPacket.SET_MASTER).U8(master).Payload());
 			result.Others = NotesFor(others, card);
 			return result;
+		}
+
+		// Which room is this user sitting in? TakeSeat() finds it the same way,
+		// but the callers below need the id BEFORE the seat is removed.
+		private static int RoomOf(int userNum)
+		{
+			if (userNum <= 0)
+			{
+				return 0;
+			}
+			lock (RoomsLock)
+			{
+				foreach (GameRoom room in Rooms.Values)
+				{
+					foreach (Seat seat in room.Seats)
+					{
+						if (seat.UserNum == userNum)
+						{
+							return room.Id;
+						}
+					}
+				}
+			}
+			return 0;
+		}
+
+		// A talking farm belongs to the FARM, not to the room session: in the retail
+		// game the chat room dies with its host. Ours stayed open forever, so after
+		// the owner walked out the op16 poll kept answering with the row and every
+		// visitor still saw 「チャット室ON」 (and could keep joining). Close it the
+		// moment the owner leaves the farm room -- both the explicit LEAVE_ROOM_REQ
+		// and the socket-drop path call this.
+		//
+		// Only the owner counts: farmUnique == the room's farm id == the owner's
+		// account id (HandleFarm op 0 derives the room as 900000 + 53 + farmUnique).
+		private static void CloseChatFarmOnLeave(int roomId, int userNum)
+		{
+			if (roomId <= 0 || userNum <= 0)
+			{
+				return;
+			}
+			if (roomId < 900000 + GameKindFarm)
+			{
+				return;
+			}
+			int farmUnique = roomId - 900000 - GameKindFarm;
+			if (farmUnique <= 0 || farmUnique != userNum)
+			{
+				return;
+			}
+			if (!FarmTalkingOf(farmUnique))
+			{
+				return;
+			}
+			SetFarmTalkingOf(farmUnique, false);
+			string farmName = FarmNameOf(farmUnique, "");
+			List<int> still = RoomUsers(roomId);
+			if (still.Count > 0)
+			{
+				// Everyone still standing in the farm gets the same two packets the
+				// 724 toggle sends, so their HUD flips back to 「チャット室OFF」
+				// immediately instead of on the next poll.
+				SendRoomNotes(NotesFor(still, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE,
+					FarmTalkingModeBody(farmUnique, FarmPublicOf(farmUnique), false, farmName))));
+				SendRoomNotes(NotesFor(still, FarmInfo(farmUnique, farmName, true)));
+			}
+			TlLog.Info("chat farm " + farmUnique + " auto-closed: owner " + userNum
+				+ " left room " + roomId + " (" + still.Count + " still inside)");
 		}
 
 		private static List<int> RoomUsers(int roomId)
@@ -2432,6 +2504,9 @@ namespace TalesLand
 				int flag = reader.Remaining > 0 ? reader.U8() : -1;
 				int index = session.GameIndex ?? 0;
 				int userNum = session.AccountId ?? 0;
+				// v41: remember the room before it is wiped -- the owner walking out
+				// of their own farm has to shut the talking farm down.
+				int wasRoom = session.RoomId;
 				session.GameIndex = null;
 				session.RoomId = 0;
 				ClearRoom(session);
@@ -2440,7 +2515,8 @@ namespace TalesLand
 				{
 					SendRoomNotes(TakeSeat(userNum));
 				}
-				TlLog.Info("leave room flag " + flag + " index " + index);
+				CloseChatFarmOnLeave(wasRoom, userNum);
+				TlLog.Info("leave room flag " + flag + " index " + index + " room " + wasRoom);
 				return;
 			}
 			if (op == 157)
@@ -5658,7 +5734,21 @@ namespace TalesLand
 			w.U32((uint)max);                           // +0x34 capacity
 			w.U32((uint)Math.Max(0, occupants));        // +0x38 occupants
 			w.Ansi(owner);                              // +0x64 owner
-			w.U8(talkType).U8(FarmPublicOf(farmUnique) ? 1 : 0).U8(FarmTalkingOf(farmUnique) ? 1 : 0);
+			// v41: the 0x9314C0 block at row+0x40 is NOT { type, public, talking }.
+			// 0x931A40 (its writer) dumps farmInfo+0x00 / +0x04 / +0x05, and the
+			// 724 request proves what those three bytes are:
+			//   04-00-00-00 | 01 | 01 14 00 | "0000test2"
+			//                       ^type ^max ^?
+			// i.e. +0x04 is the USER COUNT LIMIT the player picked in
+			// Farm_MakeRoom (Sel_UserNumList, 0x14 = 20), not a public flag.
+			// Confirmation from the renderer: CTRFarmTalkRoomPiece::setFarmRoomPiece
+			// prints "[%d/%d]" (0xb46368) with
+			//   0x7FA0C1 mov eax,[ebx+0x84] / sub from [ebx+0x88] / /0x48   -> row's
+			//          nested user vector size = 人数
+			//   0x7FA0E4 movzx ecx, byte ptr [ebx+0x44]                     -> 上限
+			// so row+0x44 IS the printed limit. It used to carry the public flag (1),
+			// which is why every chat farm row read "[1/1]" instead of "[1/20]".
+			w.U8(talkType).U8(max).U8(FarmTalkingOf(farmUnique) ? 1 : 0);
 			w.Ansi(farmName);                           //   -> row+0x48, the rendered name
 			w.U32(0);                                   // nested count
 			w.U8(0);                                    // +0x3C
@@ -5814,7 +5904,36 @@ namespace TalesLand
 			// The U8 right after the room name is the room capacity the HUD prints as
 			// "users/max". It used to be the hard-coded 20 even when the player had
 			// created a talking farm with a different size, so honour the stored value.
-			w.U32(0).U8(53).U32(0).String(name).U8(FarmMaxOf(farmUnique)).String("").U32(0).U32(roomId).U8(myIndex).U16(0).U32(0);
+			//
+			// v41: the client does NOT print that byte verbatim. A farm whose stored
+			// limit is 20 renders "1/18", so it either reserves two slots (owner +
+			// helper) or clamps to its own constant. friendopt.ini now exposes the
+			// value so it can be pinned down without a rebuild:
+			//   farmroommax=auto   (default) send FarmMaxOf(farm)
+			//   farmroommax=+2     add 2 (tests the "reserved slots" theory: 20 -> 20)
+			//   farmroommax=22     send an absolute value
+			int roomMax = FarmMaxOf(farmUnique);
+			string roomMaxOpt = FriendOpt("farmroommax", "auto").Trim().ToLowerInvariant();
+			if (roomMaxOpt.Length > 1 && (roomMaxOpt[0] == '+' || roomMaxOpt[0] == '-'))
+			{
+				int delta;
+				if (int.TryParse(roomMaxOpt, out delta))
+				{
+					roomMax = Math.Max(2, Math.Min(255, roomMax + delta));
+				}
+			}
+			else if (roomMaxOpt != "auto")
+			{
+				int fixedMax;
+				if (int.TryParse(roomMaxOpt, out fixedMax) && fixedMax >= 2 && fixedMax <= 255)
+				{
+					roomMax = fixedMax;
+				}
+			}
+			TlLog.Info("farm room enter farm=" + farmUnique + " room=" + roomId
+				+ " storedMax=" + FarmMaxOf(farmUnique) + " hudMax=" + roomMax
+				+ " (farmroommax=" + roomMaxOpt + ")");
+			w.U32(0).U8(53).U32(0).String(name).U8(roomMax).String("").U32(0).U32(roomId).U8(myIndex).U16(0).U32(0);
 			w.Bool(false).Bool(false).Bool(false).U32(0).U32(0);
 			WriteFarm(w, farmUnique, name);
 			w.U8(0).U8(0).U8(0).String("");
