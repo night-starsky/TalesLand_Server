@@ -3108,10 +3108,54 @@ namespace TalesLand
 			}
 			if (farmOp == 45)
 			{
-				int id = reader.Remaining >= 4 ? (int)reader.U32() : 0;
-				// Case 0x2E is two u32s. Result 0 calls the basic-set success handler.
-				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_46, TlWriter.Bare(12).U32(0).U32(0).Payload()));
-				TlLog.Info("farm basic set " + id + " -> ok");
+				// FARM_CLEAR_FARM_MAP_REQ -- 「农场地图初始化」。
+				// NOT "basic settings": the button is literally named BasicSetBtn
+				// but everything behind it is the map-reset path. Proof:
+				//   0x7FFF0C push 0xB29C8C            = "BasicSetBtn"
+				//   0x7FFF1B push 0xB46DC8            = "QUESTION_FARM_MAP_INIT"
+				//   0x7FFF5C push 0x7FCD70            = the OK callback
+				//   0x7FCD8F call 0x9093F0            = gate; false ->
+				//        0x7FCDD0 push 0xB46A5C = "MSG_FARM_NOT_ABLE_BASIC_SET"
+				//        and the request is never sent
+				//   0x7FCDAB call 0x92D3E0            = sender
+				//        0x92D48E mov eax,0x2D -> op 45, then write U32 farmUnique
+				//        (0x7FCD9D mov eax,[farmMgr+0xA8D8] = myFarm+0x00)
+				//   ACK 46 handler 0x9515B0: read u32 result, read u32 x, then
+				//        result == 0 -> [farmWin.vtable+0x69C] = 0x59F580
+				//                       -> 0x7FCD50 clears the dialog's 8
+				//                          placement slots (0x68 bytes each)
+				//        result != 0 -> [farmWin.vtable+0x6A0] = 0x59F5A0
+				//                       -> "onRecvFarmClearFarmMapInfoFailed"
+				//
+				// v43: the old stub answered result 0 WITHOUT clearing anything, so
+				// the client wiped its own slots while farmitems.ini kept the row and
+				// op30 replayed the items on the next farm entry -- i.e. "初始化了但
+				// 道具还在". Now the stored list is really dropped (with a .bak copy)
+				// before we claim success. Only the farm owner may do it; anyone else
+				// gets result 1 so the client shows its own failure popup.
+				int clearFarm = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				bool clearOwner = clearFarm > 0 && clearFarm == (session.AccountId ?? 0);
+				int clearedRows = 0;
+				if (clearOwner && FriendOpt("farmmapinit", "1") != "0")
+				{
+					List<int> before = FarmItemsOf(clearFarm);
+					clearedRows = before.Count;
+					if (clearedRows > 0)
+					{
+						try
+						{
+							File.Copy(FarmItemsPath, FarmItemsPath + ".bak", true);
+						}
+						catch
+						{
+						}
+						SetFarmItemsOf(clearFarm, new List<int>());
+					}
+				}
+				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_46,
+					TlWriter.Bare(12).U32(clearOwner ? 0 : 1).U32((uint)Math.Max(0, clearFarm)).Payload()));
+				TlLog.Info("farm map init farm=" + clearFarm + " owner=" + (clearOwner ? 1 : 0)
+					+ " clearedRows=" + clearedRows);
 				return;
 			}
 			if (farmOp == 52)
