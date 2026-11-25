@@ -52,6 +52,83 @@ namespace TalesLand
 		//   连带把上面三条全部打回原形（v29「卡 LOADING」就是它引起的）。
 		// ==================================================================
 
+		// ==================================================================
+		// FROZEN v42 -- 聊天农场六条，用户双开实测通过（2026-11-25 22:20）
+		//
+		// 实测结论（用户原话）：
+		//   1) 聊天农场开启后，列表能显示自己建的农场，名字也有
+		//   2) 可以关闭聊天农场了
+		//   3) 开/关的人数异常已解决（开 1/20，关 1/18）
+		//   4) 开聊天农场后农场名会被保存
+		//   5) 可以开启聊天农场了
+		//   6) 农场主离场，聊天农场自动关闭
+		//
+		// 六条各自的根因与守卫点：
+		//
+		//   [1] 列表不显示 / 名字空白
+		//       op16 那 0x90 字节的行，客户端 0x7F9EE0 只渲染三处：
+		//         row+0x48 <- 0x9314C0 块里的字符串（农场名）
+		//         row+0x24 <- farmMapImage_small%d 的图号
+		//         row+0x40 <- talkType，1-based（0x7F9FC5 mov edi,[ebx+0x40] / dec edi）
+		//       名字放线序第 3 项会落到 row+0x00，客户端永不渲染。
+		//       守卫：FarmListRow() 里名字写进 0x9314C0 块（-> row+0x48），
+		//             talkType 从 farmtalktype 取且必须 >= 1。
+		//       另：op12 正文第一个 u32 恒 0（127 次轮询全是 00-00-00-00-0A-0X），
+		//       不是 tab。守卫：HandleFarm 的 op12 段 `int listTab = 1;`。
+		//
+		//   [2] 关不掉聊天农场
+		//       724 正文真实布局（客户端写包器 0x935D00）：
+		//         U32 farmUnique | U8 talking | U8 type | U8 maxUsers | U8 tail | STR title
+		//       第 5 字节才是 talking；第 6 字节在所有样本里恒 0x01。
+		//       旧代码读反 -> talking 永远 1 -> 永远关不掉。
+		//       守卫：HandleFarm 的 op724 与 HandleRoom 的 sub==724 两处都必须
+		//             先 U32、再 talking、再 type、再 max、再 tail、再 String。
+		//
+		//   [3] 人数上限异常（1/1）
+		//       顶栏数字在客户端 0x8EF380（另一份在 0x8F0630）：
+		//         0x8EF40D  mov cl,[cache+0x171]        ; talking
+		//         0x8EF421  movzx ecx, byte[cache+0x184] ; <== 开时的上限
+		//         0x8EF42A  byte[farmMgr+0xA428] - 2     ; 关时的上限（20-2=18）
+		//         0x8EF452  push 0xB54E64 = "<color=fefb1d>%d</color>/%d"
+		//       而 cache+0x184 来自 725 的 farmInfo+0x04（0x5B4C50 拆包）。
+		//       守卫：FarmTalkingModeBody 必须写 {talkType, maxUsers, talking}，
+		//             第 2 个字节是人数上限，绝不能写 public。
+		//       列表行同理：row+0x44 是上限（0x7FA0E4 movzx ecx, byte[ebx+0x44]），
+		//       所以 FarmListRow 的 0x9314C0 块也要写 {type, max, talking}。
+		//
+		//   [4] 开完聊天农场名字被净空
+		//       725 正文必须 6 段：U32 result / U8 talking / U8 type / U8 max /
+		//       U8 x / STR name。少写 3 个字节时客户端会把字符串长度 dword
+		//       当成 type 字节吃掉，然后读到一个错位的名字。
+		//       守卫：FarmTalkingModeBody 的字段一个都不能删。
+		//
+		//   [5] 开不了聊天农场
+		//       0x8EF417 要求 talkType != 0 才走 talking 分支，0 会被判成关闭。
+		//       守卫：farmtalktype 默认 1，且 <1 时强制 1。
+		//
+		//   [6] 农场主离场，聊天农场不关
+		//       服务端原来完全没做这件事（talking 只由 724 驱动）。
+		//       守卫：CloseChatFarmOnLeave(roomId, userNum) 两个钩子
+		//             -- LEAVE_ROOM_REQ（RoomId 清零前先抓 wasRoom）
+		//             -- 断线路径（TakeSeat 之前先 RoomOf(gone) 反查）
+		//             判定：房间 id >= 900053 且 farmUnique == 房间农场 id
+		//                   且 farmUnique == 离场者账号（只认农场主）
+		//             命中后置 talking=0，并给房里剩下的人推 725 + FarmInfo。
+		//
+		// 回退开关（只改 friendopt.ini，不用重编）：
+		//   列表又空了   -> farmlistmode=1（强制 mode 1）
+		//   行被丢弃     -> farmtalktype=1（必须 >= 1）
+		//   地图图错     -> farmmaptype=0
+		//   仓库不显示   -> farmwarehouse=1
+		//   进房人数不对 -> farmroommax=auto（只影响进房容量，不影响顶栏上限）
+		//
+		// ★ 不要给 op12 加回 tab 回显：那个 u32 恒 0，回显就等于永远 mode 0。
+		// ★ 不要把 724 的第 5 字节改回 public：第 6 字节恒 1，改回去就永远关不掉。
+		// ★ 不要把 725 的 farmInfo+0x04 改回 public：顶栏会立刻变回 1/1。
+		// ★ 关闭时顶栏显示 18 是客户端自己的 20-2（农场主 + ヘルパー 预留），
+		//   全 exe 里 0xCBDFE8 没有任何写入，不由包驱动，改服务端无效。
+		// ==================================================================
+
 		private const int Seed = 0x5eed1234;
 		private const int FarmMapType = 1;
 		private const int FarmMaxPlayers = 20;
@@ -1465,6 +1542,9 @@ namespace TalesLand
 		//
 		// Only the owner counts: farmUnique == the room's farm id == the owner's
 		// account id (HandleFarm op 0 derives the room as 900000 + 53 + farmUnique).
+		// FROZEN v42 -- 聊天农场必须跟农场主一起关。
+		// 两个钩子都不能删：LEAVE_ROOM_REQ（RoomId 清零前抓 wasRoom）和断线路径
+		// （TakeSeat 之前先用 RoomOf 反查）。只认农场主，访客离开不关。
 		private static void CloseChatFarmOnLeave(int roomId, int userNum)
 		{
 			if (roomId <= 0 || userNum <= 0)
@@ -2888,6 +2968,8 @@ namespace TalesLand
 				// so echoing it made us answer mode 0 forever and the chat
 				// list was never filled at all. The poll asks for the chat
 				// farm list, so answer mode 1 unconditionally.
+				// FROZEN v42 -- 不要加回 tab 回显。这个 u32 恒 0，回显 = 永远 mode 0
+				// = 聊天农场列表彻底空。
 				int listTab = 1;
 				int selfFarm = ResolveFarmId(0, session);
 				if (selfFarm > 0)
@@ -3169,6 +3251,8 @@ namespace TalesLand
 				// 0 on create and 1 on close, i.e. NOT the farm's public/locked bit,
 				// and overwriting the stored public flag with it made the farm
 				// render with a padlock.
+				// FROZEN v42 -- 字段顺序不能动：U32 farmId / U8 talking / U8 type /
+				// U8 max / U8 tail / String。第 5 字节是 talking，第 6 字节恒 1。
 				int talkFarm = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : farmId, session);
 				int talkingFlag = reader.Remaining >= 1 ? reader.U8() : 1;
 				int typeByte = reader.Remaining >= 1 ? reader.U8() : 1;
@@ -4439,6 +4523,8 @@ namespace TalesLand
 				//           U8 public + U8 talking + String name (0x9314C0 layout).
 				// Client wrapper 0x59EF40: result == 0 runs the success UI, result == 0xC0
 				// shows FAILED_FARM_CHANGE_FARM_TALKING, any other value is ignored.
+				// FROZEN v42 -- 字段顺序不能动：U32 farmId / U8 talking / U8 type /
+				// U8 max / U8 tail / String。第 5 字节是 talking，第 6 字节恒 1。
 				int farmUnique = ResolveFarmId(reader.Remaining >= 4 ? (int)reader.U32() : 0, session);
 				int talkingFlag = reader.Remaining >= 1 ? reader.U8() : 1;
 				int typeByte = reader.Remaining >= 1 ? reader.U8() : 1;
@@ -5748,6 +5834,8 @@ namespace TalesLand
 			//   0x7FA0E4 movzx ecx, byte ptr [ebx+0x44]                     -> 上限
 			// so row+0x44 IS the printed limit. It used to carry the public flag (1),
 			// which is why every chat farm row read "[1/1]" instead of "[1/20]".
+			// FROZEN v42 -- 第 2 个字节必须是人数上限（max），不是 public。
+			// 客户端 0x8EF421 用 byte[cache+0x184] 当顶栏上限，写 public 就是 1/1。
 			w.U8(talkType).U8(max).U8(FarmTalkingOf(farmUnique) ? 1 : 0);
 			w.Ansi(farmName);                           //   -> row+0x48, the rendered name
 			w.U32(0);                                   // nested count
@@ -5814,6 +5902,9 @@ namespace TalesLand
 		// We used to put the public flag there, which is 1 -> the HUD printed
 		// "1/1" instead of "1/20". The off-state "…/18" is the client's own
 		// `farmCapacity - 2` and is not driven by any packet.
+		// FROZEN v42 -- 六段一个都不能少：U32 result / U8 talking / U8 type /
+		// U8 max / U8 x / STR name。少写 3 个字节客户端就会把字符串长度 dword
+		// 当成 type 字节吃掉，HUD 农场名立刻被净空（v38 的现象）。
 		private static byte[] FarmTalkingModeBody(int farmUnique, int maxUsers, bool talking, string title)
 		{
 			int talkType = 1;
