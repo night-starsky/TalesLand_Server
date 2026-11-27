@@ -329,6 +329,15 @@ namespace TalesLand
 		// sane signed 64-bit value.
 		private const ulong FarmPermanentUnixMs = 4102358400000UL;
 
+		// The farm-item list row (op 27 / op 30, 48 bytes each) carries a magic
+		// dword at +0x14 that the original server hard-coded:
+		//   _trcap/decomp2/AgentServer.decompiled.cs:55033  ns.Write(559370416)
+		// The client's row default constructor (0x75F190) deliberately leaves
+		// +0x14 uninitialised, which is the classic signature of a value the
+		// caller is expected to stamp and the parser validates. v62's layout
+		// wrote 0 there and the whole list was dropped -> empty warehouse.
+		private const uint FarmItemRowMagic = 559370416u;
+
 		/// <summary>
 		/// Farm rental deadline in unix milliseconds - the unit client 0x805720
 		/// (MyFarmJoin) compares against its own 64-bit clock. This is what
@@ -3278,14 +3287,32 @@ namespace TalesLand
 					TlLog.Info("farm place " + placeIds.Count + " item(s) ignored (farmplace=0)");
 					return;
 				}
-				// The request carries the full list the client now holds, so this
-				// replaces what we stored. That keeps a restart consistent and
-				// never double-counts a re-sent request.
-				SetFarmItemsOf(farmId, placeIds);
-				Send(stream, link, FarmWrap(30, FarmItemListBody(placeIds)));
-				TlLog.Info("farm place -> op30 rows=" + placeIds.Count
-					+ " ids=" + string.Join(",", placeIds.ConvertAll(v => v.ToString()).ToArray())
-					+ " (saved to farmitems.ini)");
+				// v65 -- 追加，不是替换。
+				//
+				// 原注释说「请求带的是客户端现在持有的完整列表，所以直接替换」。
+				// 实测日志否掉了这条：
+				//   01:14:16 op=29 rem=8  01-00-00-00 73-06-00-00   -> 只带 1651
+				//   01:29:07 op=29 rem=8  01-00-00-00 72-06-00-00   -> 只带 1650
+				// 两次都是 count=1 且只含【刚买的那一件】，前一件不在包里。
+				// 替换的话买第二件就把第一件抹了 —— 这就是「买东西不储存」。
+				//
+				// 改成「并集追加」对两种语义都安全：
+				//   · 客户端只发新增 -> 正确累积
+				//   · 客户端发全量   -> Contains 去重，不会翻倍
+				List<int> merged = FarmItemsOf(farmId);
+				for (int i = 0; i < placeIds.Count; i++)
+				{
+					int id = placeIds[i];
+					if (id > 0 && !merged.Contains(id))
+					{
+						merged.Add(id);
+					}
+				}
+				SetFarmItemsOf(farmId, merged);
+				Send(stream, link, FarmWrap(30, FarmItemListBody(merged)));
+				TlLog.Info("farm place -> op30 rows=" + merged.Count
+					+ " ids=" + string.Join(",", merged.ConvertAll(v => v.ToString()).ToArray())
+					+ " (added " + placeIds.Count + ")");
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_REQ)
@@ -5564,15 +5591,43 @@ namespace TalesLand
 			//   0x943F10 里的扩容算术是 `imul 0x2AAAAAAB / sar 3 / shr 31`
 			//   = 除以 0x30，也就是元素大小 **48 字节** —— 我们写的行大小没错。
 			//   循环结束后 `call [edx+0x678](&vector)` 交给农场管理器渲染。
+			//   消费端链：+0x678 -> 0x59F3C0 -> 0x763C80 -> 0x762AA0，
+			//   0x762AA0 里 `rep movsd ecx=0xC`（12 个 dword = 48 字节）再次确认
+			//   元素大小，然后以 +0x00..+0x07 这个 **u64** 为键塞进 std::map。
 			//
-			// 所以「倉庫全空」不是长度问题，而是 48 字节里的字段语义。
-			// 目前这版把 itemDescNum 同时放在 +0x00 和 +0x08，+0x04/+0x10 填 -1。
-			// 用 friendopt.ini 的 farmitemrow 可以在不重编译的情况下换字段含义：
-			//   a (默认) id, -1, id, 0, -1, 0 x7
-			//   b        id, -1, id, 1, -1, 0 x7    <- 把 +0x0C 当「数量」
-			//   c        seq, id, id, 1, 0,  0 x7    <- 把 +0x00 当序号、+0x10 当 0
+			// ★ v65 决定性证据：48 字节行 = 原版 FarmItemList 的字段序 + 魔数。
+			//
+			//   原版服务端（_trcap/decomp2/AgentServer.decompiled.cs:55020）：
+			//     ns.Write(item.FarmItemID);      // i64
+			//     ns.Write(item.ItemDescNum);     // i32
+			//     ns.Write(item.Exp);             // i32
+			//     ns.Write(item.View);            // i32
+			//     ns.Write(559370416);            // i32  <- 写死的魔数
+			//     ns.Write(item.ExpireDateTime);  // i64
+			//   客户端默认构造函数 0x75F190 逐 dword 对得上：
+			//     +0x00/+0x04 = -1 (i64 id)   +0x08 = -1 (desc)
+			//     +0x0C = -1 (exp)            +0x10 = -1 (view)
+			//     +0x14 = **不初始化**        <- 魔数槽，等着被外面填
+			//     +0x18/+0x1C = 0 (i64 expire)  +0x20 = 0
+			//     +0x24 = 不初始化(浮点)        +0x28/+0x2C = 0
+			//   「+0x14 故意不初始化」+「原版在这里写死常量」= 客户端做行合法性
+			//   校验。v62 的 variant a 在 +0x14 写 0，整份列表被丢掉，这就是
+			//   「倉庫全空、服务端却说 rows=N」的根因。
+			//
+			// 新默认 variant = m：
+			//   +0x00 i64 FarmItemID = i+1（u64 键，必须是正常小整数）
+			//   +0x08 i32 ItemDescNum
+			//   +0x0C i32 Exp = 0
+			//   +0x10 i32 View = 0
+			//   +0x14 i32 559370416   <- 魔数
+			//   +0x18 i64 ExpireDateTime
+			//   +0x20..+0x2C 四个 0
+			// friendopt.ini 开关：
+			//   farmitemrow=m  （默认）魔数 + 2099 到期
+			//   farmitemrow=m0 魔数 + 到期 0
+			//   farmitemrow=a/b/c  保留 v62 旧布局做对照（都不带魔数）
 			int n = ids == null ? 0 : ids.Count;
-			string variant = FriendOpt("farmitemrow", "a").Trim().ToLowerInvariant();
+			string variant = FriendOpt("farmitemrow", "m").Trim().ToLowerInvariant();
 			// v63 -- 0 号 itemDescNum 一律不写（见 FarmItemsOf 的注释）。
 			List<int> valid = new List<int>(n);
 			for (int k = 0; k < n; k++)
@@ -5584,6 +5639,7 @@ namespace TalesLand
 			}
 			ids = valid;
 			n = ids.Count;
+			ulong expire = variant == "m0" ? 0UL : FarmPermanentUnixMs;
 			TlWriter w = TlWriter.Bare(4 + n * 48);
 			w.U32(n);
 			for (int i = 0; i < n; i++)
@@ -5599,7 +5655,7 @@ namespace TalesLand
 					w.U32((uint)i).U32(id).U32(id).U32(1).U32(0)
 					 .U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);
 				}
-				else
+				else if (variant == "a")
 				{
 					w.U32(id);                              // +0x00
 					w.U32(0xFFFFFFFFu);                     // +0x04
@@ -5607,6 +5663,16 @@ namespace TalesLand
 					w.U32(0);                               // +0x0C  bool
 					w.U32(0xFFFFFFFFu);                     // +0x10
 					w.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);   // +0x14..+0x2C
+				}
+				else
+				{
+					w.U64((ulong)(i + 1));                  // +0x00  i64 FarmItemID
+					w.U32(id);                              // +0x08  ItemDescNum
+					w.U32(0);                               // +0x0C  Exp
+					w.U32(0);                               // +0x10  View
+					w.U32(FarmItemRowMagic);                // +0x14  魔数
+					w.U64(expire);                          // +0x18  i64 ExpireDateTime
+					w.U32(0).U32(0).U32(0).U32(0);          // +0x20..+0x2C
 				}
 			}
 			byte[] body = w.Payload();
