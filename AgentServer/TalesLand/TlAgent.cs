@@ -51,6 +51,15 @@ namespace TalesLand
 		//        -> 新守卫：farmu64 默认 permanent，
 		//           +0x48 = 2099 unix ms（过闸门），
 		//           +0x50 = 生成日期（窗口显示）。详见 WriteFarm 处注释。
+		//
+		//      ★ v60 补充（2026-11-28 00:4x）—— 和上面两条都无关的一处真缺陷：
+		//        tbluserfarm 里 userNum 1/2（v59 之前建的号）根本没有行，
+		//        因为 v59 只在 CREATE_CHARACTER_REQ 里插。行不存在时
+		//        FarmNameOf 只能回退昵称、MaxUsers 回 20、created 回今天。
+		//        -> 守卫：LoadFarmStateFromDb 先 Database.BackfillFarms()
+		//           按 userinfo 全表对齐（幂等），再读表。
+		//           同时 FarmRowOf 必须填 OwnerNum=id，否则每次 SaveFarmState
+		//           都会把 fdOwnerNum 覆盖回 0。
 		//   3) 道具显示「使用期限已満了」/ 日期 1970年01月01日 09時00分
 		//      -> 根因：DB 里 110 行真的过期了（旧默认 30 天租期），旧代码
 		//         把负剩余钳到 1000ms，客户端立刻画过期；且 cardtime=zero
@@ -5606,6 +5615,21 @@ namespace TalesLand
 			try
 			{
 				Database.EnsureFarmSchema();
+				// v60 -- 先给 v59 之前就存在的角色补行（老帐号没走过建角色那条路），
+				// 再判断「表里有没有行」。否则 4 行 ini 迁移数据会让代码以为
+				// 「DB 已经有数据」，把 userNum 1/2 这种老号永久漏在外面。
+				try
+				{
+					int added = Database.BackfillFarms();
+					if (added > 0)
+					{
+						TlLog.Info("tbluserfarm backfilled for " + added + " existing account(s)");
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("tbluserfarm backfill failed: " + ex.Message);
+				}
 				long rows = Database.FarmRowCount();
 				if (rows > 0)
 				{
@@ -5663,6 +5687,9 @@ namespace TalesLand
 		{
 			TlFarmRow r = new TlFarmRow();
 			r.FarmUnique = id;
+			// v60 -- 本服约定 farmUnique == fdUserNum，owner 就是它自己。
+			// 不填的话每次 SaveFarmState 都会把 fdOwnerNum 覆盖成 0。
+			r.OwnerNum = id;
 			string nm;
 			FarmNames.TryGetValue(id, out nm);
 			r.Name = nm ?? "";

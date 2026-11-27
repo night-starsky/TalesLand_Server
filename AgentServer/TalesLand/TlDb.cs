@@ -950,6 +950,51 @@ namespace TalesLand
 			}
 		}
 
+		// ------------------------------------------------------------------
+		// v60 -- 给「v59 之前就存在的角色」补农场行。
+		//
+		// v59 只在 CREATE_CHARACTER_REQ 里插行，老帐号（本机是 userNum 1/2）
+		// 从来没走过那条路，于是 tbluserfarm 里没有它们的行：
+		//   · 别人从 TalesBook 点进它们的农场 -> ResolveFarmId 仍然回 userNum，
+		//     但 FarmNameOf 只能回退成昵称，MaxUsers/created 全是默认值；
+		//   · 一旦 SaveFarmState 跑一次，这些「凭空」的农场才被写进表，
+		//     时间点是「今天」，跟真实建号时间不符。
+		// 所以启动时按 userinfo 全表对齐一次，幂等，重复跑不会多插。
+		//
+		// 本服约定 farmUnique == fdUserNum（见 TlAgent.ResolveFarmId），
+		// 因此 fdOwnerNum 直接填同一个值；created 取 userinfo.fdInsertTime
+		// （服务器本地墙钟，与 TlAgent.AccountCreatedOf 的算法一致）。
+		// ------------------------------------------------------------------
+		public int BackfillFarms()
+		{
+			int inserted = 0;
+			using (MySqlConnection c = Open())
+			{
+				using (MySqlCommand cmd = new MySqlCommand(
+					"INSERT INTO `tbluserfarm` (`fdFarmUnique`,`fdOwnerNum`,`fdName`,`fdPublic`," +
+					"`fdTalking`,`fdMaxUsers`,`fdCreatedUnixMs`,`fdNotice`,`fdPassword`," +
+					"`fdMapType`,`fdUpdateTime`) " +
+					"SELECT u.`fdUserNum`, u.`fdUserNum`, " +
+					"IFNULL(NULLIF(u.`fdNickname`,''), CONCAT('Farm',u.`fdUserNum`)), " +
+					"1,0,20, IFNULL(UNIX_TIMESTAMP(u.`fdInsertTime`),0)*1000, " +
+					"'','',0,NOW() " +
+					"FROM `userinfo` u LEFT JOIN `tbluserfarm` f " +
+					"ON f.`fdFarmUnique` = u.`fdUserNum` " +
+					"WHERE f.`fdFarmUnique` IS NULL", c))
+				{
+					inserted = cmd.ExecuteNonQuery();
+				}
+				// 早期迁移（v58 从 farmstate.ini 搬过来）没写 owner，补成约定值。
+				using (MySqlCommand cmd = new MySqlCommand(
+					"UPDATE `tbluserfarm` SET `fdOwnerNum`=`fdFarmUnique` " +
+					"WHERE `fdOwnerNum`=0", c))
+				{
+					cmd.ExecuteNonQuery();
+				}
+			}
+			return inserted;
+		}
+
 		/// <summary>
 		/// All farm rows, keyed by farmUnique. OwnerNum is 0 when unknown.
 		/// </summary>
@@ -996,8 +1041,13 @@ namespace TalesLand
 				"ON DUPLICATE KEY UPDATE `fdOwnerNum`=VALUES(`fdOwnerNum`),`fdName`=VALUES(`fdName`)," +
 				"`fdPublic`=VALUES(`fdPublic`),`fdTalking`=VALUES(`fdTalking`)," +
 				"`fdMaxUsers`=VALUES(`fdMaxUsers`),`fdCreatedUnixMs`=VALUES(`fdCreatedUnixMs`)," +
-				"`fdNotice`=VALUES(`fdNotice`),`fdPassword`=VALUES(`fdPassword`)," +
-				"`fdMapType`=VALUES(`fdMapType`),`fdUpdateTime`=NOW()", c))
+				// v60 -- 公告/密码/地形这三列目前没有内存副本（TlAgent.FarmRowOf
+				// 只会填 0/空串），直接覆盖会把以后写进去的值擦掉。空值一律
+				// 保留库里原值，非空才更新。
+				"`fdNotice`=IF(VALUES(`fdNotice`)='',`fdNotice`,VALUES(`fdNotice`))," +
+				"`fdPassword`=IF(VALUES(`fdPassword`)='',`fdPassword`,VALUES(`fdPassword`))," +
+				"`fdMapType`=IF(VALUES(`fdMapType`)=0,`fdMapType`,VALUES(`fdMapType`))," +
+				"`fdUpdateTime`=NOW()", c))
 			{
 				cmd.Parameters.AddWithValue("@u", row.FarmUnique);
 				cmd.Parameters.AddWithValue("@o", row.OwnerNum);
