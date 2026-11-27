@@ -502,6 +502,8 @@ namespace TalesLand
 			// v58 -- 农场同样启动即建表 + 迁移，日志里直接能看到
 			// 「farm state: db rows=N」还是「migrated to tbluserfarm: N farm(s)」。
 			EnsureFarmState();
+			// v59 -- 农场佈置物件表（tbluserfarmitem）同理，启动即建表 + 迁移。
+			EnsureFarmItems();
 			IPAddress ip = IPAddress.Parse(host);
 			AdvertisedHost = host;
 			TlCommunityHost.Start();
@@ -1932,8 +1934,9 @@ namespace TalesLand
 				if (created == null)
 				{
 					Send(stream, link, new TlWriter((int)TlAgentPacket.CREATE_NEW_CHARACTER_FAILED).U16(1).Payload());
-					return;
-				}
+					return;				}
+				// v59 -- 创建角色即落一条农场记录（farmUnique == fdUserNum）。
+				EnsureFarmRowFor(created.Id, nickname);
 				session.CharacterSetNum = setNum;
 				Send(stream, link, new TlWriter((int)TlAgentPacket.CREATE_CHARACTER_OK).Bytes(Appearance(created)).U32(setNum).String(nickname).Payload());
 				return;
@@ -5333,11 +5336,10 @@ namespace TalesLand
 				try
 				{
 					string path = FarmItemsPath;
-					if (!File.Exists(path))
-					{
-						return;
-					}
-					foreach (string raw in File.ReadAllLines(path))
+					// v59: 文件不存在也不能 return —— 关掉 ini 之后还要从
+					// tbluserfarmitem 里把佈置物件读回来。
+					string[] iniLines = File.Exists(path) ? File.ReadAllLines(path) : new string[0];
+					foreach (string raw in iniLines)
 					{
 						string line = raw.Trim();
 						if (line.Length == 0 || line[0] == '#')
@@ -5371,10 +5373,61 @@ namespace TalesLand
 					TlLog.Warn("farm items load failed: " + ex.Message);
 				}
 			}
+			// v59 -- ini 读完再去数据库对齐（DB 优先，空库时把 ini 迁移上去）。
+			LoadFarmItemsFromDb();
+		}
+
+		private static void LoadFarmItemsFromDb()
+		{
+			if (Database == null)
+			{
+				return;
+			}
+			try
+			{
+				Database.EnsureFarmItemSchema();
+				long rows = Database.FarmItemRowCount();
+				if (rows > 0)
+				{
+					Dictionary<int, List<int>> db = Database.LoadFarmItems();
+					lock (FarmItemsLock)
+					{
+						FarmItems.Clear();
+						foreach (KeyValuePair<int, List<int>> kv in db)
+						{
+							FarmItems[kv.Key] = kv.Value;
+						}
+					}
+					TlLog.Info("farm items: db rows=" + rows + " (authoritative, ini ignored)");
+					return;
+				}
+				List<KeyValuePair<int, List<int>>> snap = new List<KeyValuePair<int, List<int>>>();
+				lock (FarmItemsLock)
+				{
+					foreach (KeyValuePair<int, List<int>> row in FarmItems)
+					{
+						snap.Add(new KeyValuePair<int, List<int>>(row.Key, new List<int>(row.Value)));
+					}
+				}
+				foreach (KeyValuePair<int, List<int>> row in snap)
+				{
+					Database.ReplaceFarmItems(row.Key, row.Value);
+				}
+				if (snap.Count > 0)
+				{
+					TlLog.Info("farmitems.ini migrated to tbluserfarmitem: " + snap.Count + " farm(s)");
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm items db failed: " + ex.Message);
+			}
 		}
 
 		private static void SaveFarmItems()
 		{
+			// v59 -- 除了写 ini，还要同步进 tbluserfarmitem。
+			List<KeyValuePair<int, List<int>>> snap = new List<KeyValuePair<int, List<int>>>();
 			try
 			{
 				lock (FarmItemsLock)
@@ -5383,6 +5436,9 @@ namespace TalesLand
 					lines.Add("# TalesLand farm items, id=itemDesc,itemDesc,...");
 					foreach (KeyValuePair<int, List<int>> row in FarmItems)
 					{
+						// 先记进快照（空列表也要记，这样数据库里会被清空）
+						snap.Add(new KeyValuePair<int, List<int>>(
+							row.Key, row.Value == null ? new List<int>() : new List<int>(row.Value)));
 						if (row.Value == null || row.Value.Count == 0)
 						{
 							continue;
@@ -5395,6 +5451,20 @@ namespace TalesLand
 			catch (Exception ex)
 			{
 				TlLog.Warn("farm items save failed: " + ex.Message);
+			}
+			if (Database != null && snap.Count > 0)
+			{
+				try
+				{
+					foreach (KeyValuePair<int, List<int>> row in snap)
+					{
+						Database.ReplaceFarmItems(row.Key, row.Value);
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("farm items db save failed: " + ex.Message);
+				}
 			}
 		}
 
@@ -5716,6 +5786,39 @@ namespace TalesLand
 				FarmNames[unique] = name;
 			}
 			SaveFarmState();
+		}
+
+		// ==================================================================
+		// v59 -- 创建角色时就落一条农场记录。
+		//
+		// 用户转述的结论里有一点是对的：「创建角色时漏了插农场记录」。
+		// 本服的约定是 farmUnique == fdUserNum（见 ResolveFarmId），农场名
+		// 默认等于昵称，期限永久（farmu64=permanent），所以创建角色时把
+		// 这一行写进 tbluserfarm 即可，后面进农场只是读。
+		//
+		// 注意：不要在这里发任何封包。客户端此刻还在角色选择界面，
+		// myFarm 要等登录进大厅后由 op23 / op24 去填。
+		// ==================================================================
+		private static void EnsureFarmRowFor(int userNum, string nickname)
+		{
+			if (userNum <= 0)
+			{
+				return;
+			}
+			EnsureFarmState();
+			bool exists;
+			lock (FarmStateLock)
+			{
+				exists = FarmNames.ContainsKey(userNum);
+			}
+			if (exists)
+			{
+				return;
+			}
+			SetFarmNameOf(userNum, string.IsNullOrEmpty(nickname) ? ("Farm" + userNum) : nickname);
+			FarmCreatedOf(userNum);
+			TlLog.Info("farm row created at character creation user=" + userNum
+				+ " name=" + nickname + " (tbluserfarm)");
 		}
 
 		private static bool FarmPublicOf(int unique)

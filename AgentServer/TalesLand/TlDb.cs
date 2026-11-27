@@ -1013,6 +1013,115 @@ namespace TalesLand
 			}
 		}
 
+		// ==================================================================
+		// v59 -- 农场佈置/購買的物件表 tbluserfarmitem
+		//
+		// 原本只存在 farmitems.ini（id=itemDesc,itemDesc,...），也就是
+		// 「農場購買/佈置只改記憶體、沒寫資料庫」的那一半。現在按同一套
+		// DB 優先模式補上。
+		//
+		// 目前 op 29（FARM_PLACE_FARM_ITEM_REQ）只帶 itemDescNum 清單，
+		// 沒有座標；op 47/48（提交地圖擺放）還沒實作，所以 x/y/layer/rotate
+		// 先建好欄位留著，等那兩條 op 接上再填。
+		// ==================================================================
+		public void EnsureFarmItemSchema()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"CREATE TABLE IF NOT EXISTS `tbluserfarmitem` (" +
+				"`fdFarmUnique` BIGINT NOT NULL," +
+				"`fdSeq` INT NOT NULL," +
+				"`fdItemDescNum` INT NOT NULL," +
+				"`fdPosX` INT NOT NULL DEFAULT 0," +
+				"`fdPosY` INT NOT NULL DEFAULT 0," +
+				"`fdLayer` INT NOT NULL DEFAULT 0," +
+				"`fdRotate` INT NOT NULL DEFAULT 0," +
+				"`fdUpdateTime` DATETIME NULL," +
+				"PRIMARY KEY (`fdFarmUnique`,`fdSeq`)," +
+				"KEY `idx_item` (`fdItemDescNum`)" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", c))
+			{
+				cmd.ExecuteNonQuery();
+			}
+		}
+
+		public long FarmItemRowCount()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand("SELECT COUNT(*) FROM `tbluserfarmitem`", c))
+			{
+				return Convert.ToInt64(cmd.ExecuteScalar());
+			}
+		}
+
+		public Dictionary<int, List<int>> LoadFarmItems()
+		{
+			Dictionary<int, List<int>> map = new Dictionary<int, List<int>>();
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT `fdFarmUnique`,`fdItemDescNum` FROM `tbluserfarmitem` " +
+				"ORDER BY `fdFarmUnique`,`fdSeq`", c))
+			using (MySqlDataReader rd = cmd.ExecuteReader())
+			{
+				while (rd.Read())
+				{
+					int farm = Convert.ToInt32(rd.GetValue(0));
+					int item = Convert.ToInt32(rd.GetValue(1));
+					List<int> list;
+					if (!map.TryGetValue(farm, out list))
+					{
+						list = new List<int>();
+						map[farm] = list;
+					}
+					list.Add(item);
+				}
+			}
+			return map;
+		}
+
+		/// <summary>
+		/// Replace one farm's placed-item list atomically (delete + insert).
+		/// </summary>
+		public void ReplaceFarmItems(int farmUnique, List<int> items)
+		{
+			if (farmUnique <= 0)
+			{
+				return;
+			}
+			using (MySqlConnection c = Open())
+			{
+				using (MySqlTransaction tx = c.BeginTransaction())
+				{
+					using (MySqlCommand del = new MySqlCommand(
+						"DELETE FROM `tbluserfarmitem` WHERE `fdFarmUnique`=@f", c, tx))
+					{
+						del.Parameters.AddWithValue("@f", farmUnique);
+						del.ExecuteNonQuery();
+					}
+					if (items != null)
+					{
+						for (int i = 0; i < items.Count; i++)
+						{
+							if (items[i] <= 0)
+							{
+								continue;
+							}
+							using (MySqlCommand ins = new MySqlCommand(
+								"INSERT INTO `tbluserfarmitem` (`fdFarmUnique`,`fdSeq`,`fdItemDescNum`,`fdUpdateTime`) " +
+								"VALUES (@f,@s,@i,NOW())", c, tx))
+							{
+								ins.Parameters.AddWithValue("@f", farmUnique);
+								ins.Parameters.AddWithValue("@s", i);
+								ins.Parameters.AddWithValue("@i", items[i]);
+								ins.ExecuteNonQuery();
+							}
+						}
+					}
+					tx.Commit();
+				}
+			}
+		}
+
 		/// <summary>
 		/// Opcode 292 kind 3. The second string is the result item or the recipe card.
 		/// Success is opcode 314 with the crafted item and its float attribute bits.
