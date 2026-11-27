@@ -807,6 +807,90 @@ namespace TalesLand
 			return cards;
 		}
 
+		// ==================================================================
+		// FROZEN v53 -- 任务进度落库（v46..v52 是写在 queststate.ini 里的）。
+		//
+		// ★ 为什么要搬进 DB：
+		//   queststate.ini 是「唯一副本」，误删或被整理配置时改坏，任务完成记录
+		//   就永久没了 —— 童话书退回未点亮、新手任务重复弹窗，都是这个后果。
+		//   DB 跟着 talesland_db 一起备份/还原，而且玩家进度本来就该在 DB 里。
+		//
+		// ★ 表是幂等建的（CREATE TABLE IF NOT EXISTS），不用手工跑 SQL。
+		//   命名沿用本库习惯：用户数据表 tbl 前缀、字段 fd 前缀。
+		//
+		// ★ fdState 语义：1 = 已完成（当前只用到这个）。
+		//   留一列 fdCompleteDateTime 方便以后查「什么时候完成的」。
+		// ==================================================================
+		public void EnsureQuestSchema()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"CREATE TABLE IF NOT EXISTS `tbluserquest` (" +
+				"`fdUserNum` BIGINT NOT NULL," +
+				"`fdQuestNum` BIGINT NOT NULL," +
+				"`fdState` TINYINT NOT NULL DEFAULT 1," +
+				"`fdCompleteDateTime` DATETIME NULL," +
+				"PRIMARY KEY (`fdUserNum`,`fdQuestNum`)," +
+				"KEY `idx_user` (`fdUserNum`)" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", c))
+			{
+				cmd.ExecuteNonQuery();
+			}
+		}
+
+		// 表里一共有几行 —— 只用来判断「要不要从 queststate.ini 做一次性迁移」。
+		public long QuestRowCount()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand("SELECT COUNT(*) FROM `tbluserquest`", c))
+			{
+				return Convert.ToInt64(cmd.ExecuteScalar());
+			}
+		}
+
+		// 某账号已完成的全部任务号，升序。
+		public List<int> CompletedQuests(int userNum)
+		{
+			List<int> ids = new List<int>();
+			if (userNum <= 0)
+			{
+				return ids;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT `fdQuestNum` FROM `tbluserquest` WHERE `fdUserNum`=@u AND `fdState`>=1 ORDER BY `fdQuestNum`", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				using (MySqlDataReader rd = cmd.ExecuteReader())
+				{
+					while (rd.Read())
+					{
+						ids.Add(Convert.ToInt32(rd.GetValue(0)));
+					}
+				}
+			}
+			return ids;
+		}
+
+		// 记一条完成。返回 true = 这次是新插入（之前没记过）。
+		// 用 INSERT IGNORE 靠 affected-rows 判断，避免「先查后写」的竞态。
+		public bool CompleteQuest(int userNum, int questNum)
+		{
+			if (userNum <= 0 || questNum <= 0)
+			{
+				return false;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"INSERT IGNORE INTO `tbluserquest` (`fdUserNum`,`fdQuestNum`,`fdState`,`fdCompleteDateTime`) " +
+				"VALUES (@u,@q,1,NOW())", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				cmd.Parameters.AddWithValue("@q", questNum);
+				return cmd.ExecuteNonQuery() > 0;
+			}
+		}
+
 		/// <summary>
 		/// Opcode 292 kind 3. The second string is the result item or the recipe card.
 		/// Success is opcode 314 with the crafted item and its float attribute bits.

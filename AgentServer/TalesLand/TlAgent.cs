@@ -480,6 +480,9 @@ namespace TalesLand
 		{
 			TlDb db = new TlDb(connectionString);
 			Database = db;
+			// v53 -- 启动时就建表 + 做一次性 ini 迁移，别等第一个玩家登录才做。
+			// 放在这里的好处：出问题启动日志里立刻能看到，而不是等玩家报「书不亮」。
+			EnsureQuestState();
 			IPAddress ip = IPAddress.Parse(host);
 			AdvertisedHost = host;
 			TlCommunityHost.Start();
@@ -2580,8 +2583,9 @@ namespace TalesLand
 					//   客户端登录时任务状态又是全新的，于是 v47..v50 的写法
 					//   等价于「每次登录都重放一遍新手任务完成」，用户得反复点确认。
 					//
-					// ★ 判据用 queststate.ini 里已有的完成记录（v46 就在写）：
-					//   没记录 -> 发 371+380（弹一次）+ 落盘
+					// ★ 判据用 DB 里已有的完成记录（v53 起是 tbluserquest，
+					//   v46..v52 是 queststate.ini，迁移后已入库）：
+					//   没记录 -> 发 371+380（弹一次）+ 落库
 					//   有记录 -> 跳过 371+380。任务显示为「已完成」靠的是 344
 					//             里那条 state=2 的记录（QuestInfoBody），不依赖 380。
 					//
@@ -2783,7 +2787,7 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.COMPLETE_NEW_QUEST_REQ)
 			{
 				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
-				// FROZEN v46 -- 完成的任务必须落库（queststate.ini）。
+				// FROZEN v46 / v53 -- 完成的任务必须落库（tbluserquest）。
 				// 客户端回包只带 quest id，服务端不记的话，下一次 344
 				// 刷新就把它当成没做过 —— 这就是童话书「亮一下就灭」的原因。
 				CompleteQuestOf(session.AccountId ?? 0, quest);
@@ -4838,7 +4842,22 @@ namespace TalesLand
 		// ever misbehaves at login, set questinfo=off and relog: that restores
 		// byte-for-byte the old reply.
 		// ------------------------------------------------------------------
-		private static readonly Dictionary<int, HashSet<int>> CompletedQuests = new Dictionary<int, HashSet<int>>();
+		// ==================================================================
+		// FROZEN v53 -- 任务进度：DB 为准（表 tbluserquest），ini 只做一次性迁移。
+		//
+		// ★ v46..v52 的写法是把「已完成任务」存在 queststate.ini 里，那是唯一副本：
+		//   误删、被整理配置时改坏、换机器忘了拷，记录就永久没了 ——
+		//   后果是童话书退回未点亮 + 新手任务重复弹窗。
+		//   玩家进度必须进 DB，跟着 talesland_db 一起备份/还原。
+		//
+		// ★ 迁移策略（安全第一）：
+		//   只在【表里一行都没有】的时候，才把 queststate.ini 的内容导进去一次。
+		//   导完就以 DB 为准，之后文件存在与否、内容是什么，都不再读取。
+		//   所以：删掉 queststate.ini 不会造成任何数据损失。
+		//
+		// ★ 每次调用都直接查 DB（单行主键查询，本地 MySQL 开销可忽略），
+		//   不做进程内缓存 —— 缓存才是「改了 DB 不生效」「重启才生效」的根源。
+		// ==================================================================
 		private static readonly object QuestStateLock = new object();
 		private static bool _questStateLoaded;
 		private static string _questStatePath;
@@ -4868,13 +4887,36 @@ namespace TalesLand
 					return;
 				}
 				_questStateLoaded = true;
+				if (Database == null)
+				{
+					TlLog.Warn("quest state: db not ready, skip");
+					return;
+				}
 				try
 				{
+					Database.EnsureQuestSchema();
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("quest schema ensure failed: " + ex.Message);
+					return;
+				}
+				try
+				{
+					long rows = Database.QuestRowCount();
+					if (rows > 0)
+					{
+						TlLog.Info("quest state: db rows=" + rows + " (authoritative, ini ignored)");
+						return;
+					}
 					string path = QuestStatePath;
 					if (!File.Exists(path))
 					{
+						TlLog.Info("quest state: db empty, no queststate.ini to migrate");
 						return;
 					}
+					int accounts = 0;
+					int quests = 0;
 					foreach (string raw in File.ReadAllLines(path))
 					{
 						string line = raw.Trim();
@@ -4892,50 +4934,30 @@ namespace TalesLand
 						{
 							continue;
 						}
-						HashSet<int> set = new HashSet<int>();
+						bool any = false;
 						foreach (string part in line.Substring(eq + 1).Split(','))
 						{
 							int quest;
 							if (int.TryParse(part.Trim(), out quest) && quest > 0)
 							{
-								set.Add(quest);
+								if (Database.CompleteQuest(userNum, quest))
+								{
+									quests++;
+								}
+								any = true;
 							}
 						}
-						if (set.Count > 0)
+						if (any)
 						{
-							CompletedQuests[userNum] = set;
+							accounts++;
 						}
 					}
-					TlLog.Info("quest state loaded " + CompletedQuests.Count + " account(s)");
+					TlLog.Info("queststate.ini migrated to tbluserquest: " + accounts + " account(s), " + quests + " quest(s)");
 				}
 				catch (Exception ex)
 				{
-					TlLog.Info("quest state load failed: " + ex.Message);
+					TlLog.Warn("queststate.ini migrate failed: " + ex.Message);
 				}
-			}
-		}
-
-		private static void SaveQuestState()
-		{
-			try
-			{
-				List<string> lines = new List<string>();
-				lines.Add("# 已完成任务，每行 userNum=quest1,quest2,...  (由 op379 自动写入)");
-				foreach (KeyValuePair<int, HashSet<int>> kv in CompletedQuests)
-				{
-					if (kv.Value.Count == 0)
-					{
-						continue;
-					}
-					List<int> ids = new List<int>(kv.Value);
-					ids.Sort();
-					lines.Add(kv.Key + "=" + string.Join(",", ids.ConvertAll(x => x.ToString()).ToArray()));
-				}
-				File.WriteAllLines(QuestStatePath, lines.ToArray());
-			}
-			catch (Exception ex)
-			{
-				TlLog.Info("quest state save failed: " + ex.Message);
 			}
 		}
 
@@ -4946,35 +4968,39 @@ namespace TalesLand
 				return;
 			}
 			EnsureQuestState();
-			lock (QuestStateLock)
+			if (Database == null)
 			{
-				HashSet<int> set;
-				if (!CompletedQuests.TryGetValue(userNum, out set))
+				return;
+			}
+			try
+			{
+				if (Database.CompleteQuest(userNum, questNum))
 				{
-					set = new HashSet<int>();
-					CompletedQuests[userNum] = set;
+					TlLog.Info("quest progress saved user=" + userNum + " quest=" + questNum);
 				}
-				if (set.Add(questNum))
-				{
-					SaveQuestState();
-				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("quest progress save failed: " + ex.Message);
 			}
 		}
 
 		private static List<int> CompletedQuestsOf(int userNum)
 		{
 			EnsureQuestState();
-			lock (QuestStateLock)
+			if (Database == null || userNum <= 0)
 			{
-				HashSet<int> set;
-				if (userNum > 0 && CompletedQuests.TryGetValue(userNum, out set))
-				{
-					List<int> ids = new List<int>(set);
-					ids.Sort();
-					return ids;
-				}
+				return new List<int>();
 			}
-			return new List<int>();
+			try
+			{
+				return Database.CompletedQuests(userNum);
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("quest progress read failed: " + ex.Message);
+				return new List<int>();
+			}
 		}
 
 		// ==================================================================
