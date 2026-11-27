@@ -3266,6 +3266,52 @@ namespace TalesLand
 				Send(stream, link, FarmWrap((int)TlFarmPacket.GET_FARM_ITEM_MSG_OK, TlWriter.Bare(8).U32(0).Payload()));
 				return;
 			}
+			if (farmOp == (int)TlFarmPacket.FARM_GET_MY_FARM_INFO_REQ)
+			{
+				// ==========================================================
+				// v56 -- 「进入我的农场」/ TalesBook 点选进入 一直报「过期」的
+				//        真正原因：客户端会主动发 op 23 要自己的农场结构，
+				//        我们从来没回过，只能靠 sub 18 那个信封硬塞。
+				//
+				// 客户端 334 子命令分派（实测，不是猜）：
+				//   0x94FDAC  add eax,-3           ; sub - 3
+				//   0x94FDAF  cmp eax,0x77         ; 0..119
+				//   0x94FDB8  movzx edx,byte [eax+0x953054]   ; 字节翻译表
+				//   0x94FDBF  jmp [edx*4 + 0x952F40]          ; 32 位跳转表
+				// 字节表 0x953054[sub-3]：sub 16 -> idx 5，sub 18 -> idx 6，
+				//                          sub 24 -> idx 9。
+				//
+				//   idx 9  = 0x95109E  sub 24 FARM_GET_MY_FARM_INFO_OK  ★正确
+				//     U32 result   (0=成功；非 0 会再读一个 U32 走 +0x670 失败分支)
+				//     Farm struct  -> 0x919970 **直接写进 myFarm(singleton+0xA8D8)**
+				//     call vtable+0x66C（刷新我的农场）
+				//     没有尾部 flag 字节
+				//
+				//   idx 6  = 0x950A71  sub 18 FARM_CREATE_FARM_FAILED（现在用的）
+				//     U32 result
+				//     Farm struct  -> 先解析到临时对象，再用 0x59A510 拷贝进 myFarm
+				//     U8 flag      -> flag==0 触发 vtable+0x5F8
+				//                      = 「ファームを作成するのに成功しました。」
+				//
+				// 两者最终都写 myFarm，但 sub 24 是协议上正确的那条，而且是
+				// 客户端主动要的。op 23 以前直接掉进默认分支被丢弃，所以
+				// myFarm 什么时候有值全看我们那两条不请自来的 sub 18 ——
+				// 窗口创建时（0x80508C 把 myFarm 拷到窗口自己的 +0x40）
+				// 一旦 myFarm 还是空的，farmUnique==0：
+				//   0x805091  cmp [edi],ebx / jg 0x8051E5   ; 有农场才走正常分支
+				//   -> 0x805AFF cmp ebx,1 / jne 0x805BAB   ; CheckFarmPeirod
+				//   -> 0x805B47 call 0x804B10              ; 打开 FarmTicketBuy.gui
+				// 这条分支**完全不看期限**，所以 v49/v55 改 +0x48 一点用都没有
+				// —— 与用户实测「V49 无效」完全一致。
+				// ==========================================================
+				int myFarmId = ResolveFarmId(0, session);
+				TlWriter body = TlWriter.Bare(80);
+				body.U32(0);
+				WriteFarm(body, myFarmId, FarmNameOf(myFarmId, name));
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_MY_FARM_INFO_OK, body.Payload()));
+				TlLog.Info("farm my-info ack op23 -> sub24 farm=" + myFarmId);
+				return;
+			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_REQ)
 			{
 				// v38: this is the farm WAREHOUSE list, and we used to answer it
@@ -6171,7 +6217,17 @@ namespace TalesLand
 			string u64Mode = FriendOpt("farmu64", "permanent").Trim().ToLowerInvariant();
 			ulong periodA;
 			ulong periodB;
-			if (u64Mode == "permanent" || u64Mode == "auto")
+			if (u64Mode == "permanent2" || u64Mode == "auto2")
+			{
+				// v56 备用档：两个 u64 全部填 2099。
+				// +0x50 全 exe 只有「格式化显示」会读（+0x50 低 32 位零命中，
+				// 高 32 位两处都在序列化路径 0x95D823/0x95D87A），所以改它
+				// 不影响任何判定，只是窗口日期会显示 2099-12-31。
+				// 只有在 permanent 仍然报过期时才需要切到这个档。
+				periodA = FarmDeadlineUnixMs();
+				periodB = periodA;
+			}
+			else if (u64Mode == "permanent" || u64Mode == "auto")
 			{
 				// +0x48 过期限检查，+0x50 保显示。见上面 FROZEN v55 证据链。
 				periodA = FarmDeadlineUnixMs();
