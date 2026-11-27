@@ -499,6 +499,9 @@ namespace TalesLand
 			// v53 -- 启动时就建表 + 做一次性 ini 迁移，别等第一个玩家登录才做。
 			// 放在这里的好处：出问题启动日志里立刻能看到，而不是等玩家报「书不亮」。
 			EnsureQuestState();
+			// v58 -- 农场同样启动即建表 + 迁移，日志里直接能看到
+			// 「farm state: db rows=N」还是「migrated to tbluserfarm: N farm(s)」。
+			EnsureFarmState();
 			IPAddress ip = IPAddress.Parse(host);
 			AdvertisedHost = host;
 			TlCommunityHost.Start();
@@ -3305,11 +3308,33 @@ namespace TalesLand
 				// —— 与用户实测「V49 无效」完全一致。
 				// ==========================================================
 				int myFarmId = ResolveFarmId(0, session);
-				TlWriter body = TlWriter.Bare(80);
-				body.U32(0);
-				WriteFarm(body, myFarmId, FarmNameOf(myFarmId, name));
-				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_MY_FARM_INFO_OK, body.Payload()));
+				Send(stream, link, FarmInfo(myFarmId, FarmNameOf(myFarmId, name), true));
 				TlLog.Info("farm my-info ack op23 -> sub24 farm=" + myFarmId);
+				return;
+			}
+			if (farmOp == 21)
+			{
+				// v57 -- FARM_GET_FARM_INFO_REQ（别人的农场，TalesBook / 资料卡
+				// 点选进入农场时发的）。以前完全没处理，客户端拿不到对方农场
+				// 结构就沿用自己那份空的 -> 同样走到买券窗。
+				//
+				// 回包 sub 22 = FARM_GET_FARM_INFO_OK，解析点 0x950FF6 (idx 8)：
+				//   U32 A        (原样回显请求里的 farmUnique)
+				//   U32 result   (0=成功)
+				//   Farm struct  -> 0x919970 解析到临时对象
+				//   call vtable+0x664(A, &temp)   交给农场管理器（不动 myFarm）
+				uint asked = reader.Remaining >= 4 ? reader.U32() : (uint)farmId;
+				int want = (int)asked;
+				if (want <= 0)
+				{
+					want = farmId;
+				}
+				string wantName = FarmNameOf(want, null);
+				TlWriter b = TlWriter.Bare(80);
+				b.U32(asked).U32(0);
+				WriteFarm(b, want, wantName);
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_INFO_OK, b.Payload()));
+				TlLog.Info("farm info ack op21 -> sub22 farm=" + want);
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_REQ)
@@ -5448,11 +5473,10 @@ namespace TalesLand
 				try
 				{
 					string path = FarmStatePath;
-					if (!File.Exists(path))
-					{
-						return;
-					}
-					foreach (string line in File.ReadAllLines(path))
+					// v58: 文件不存在也不能 return —— 关掉 ini 之后还要从
+					// tbluserfarm 里把农场读回来。
+					string[] iniLines = File.Exists(path) ? File.ReadAllLines(path) : new string[0];
+					foreach (string line in iniLines)
 					{
 						string s = line.Trim();
 						if (s.Length == 0 || s[0] == '#' || s[0] == ';')
@@ -5490,10 +5514,103 @@ namespace TalesLand
 					TlLog.Info("farm state load failed: " + ex.Message);
 				}
 			}
+			// v58 -- ini 读完再去数据库对齐（DB 优先，空库时把 ini 迁移上去）。
+			LoadFarmStateFromDb();
+		}
+
+		// ==================================================================
+		// v58 -- 农场数据入库。用户原话：「农场这种问题，就是缺数据表」。
+		//
+		// 规则与 v53 的 tbluserquest 完全一致：
+		//   · DB 里有行 -> DB 权威，farmstate.ini 只当历史遗留被忽略
+		//   · DB 是空的 -> 把 farmstate.ini 里的农场一次性迁移进表
+		//   · 之后每次 SaveFarmState 都 upsert 回表
+		// 这样删掉 farmstate.ini 也不会丢农场。
+		// ==================================================================
+		private static void LoadFarmStateFromDb()
+		{
+			if (Database == null)
+			{
+				return;
+			}
+			try
+			{
+				Database.EnsureFarmSchema();
+				long rows = Database.FarmRowCount();
+				if (rows > 0)
+				{
+					Dictionary<int, TlFarmRow> db = Database.LoadFarms();
+					lock (FarmStateLock)
+					{
+						FarmNames.Clear();
+						FarmPublicFlags.Clear();
+						FarmTalkingFlags.Clear();
+						FarmMaxUsers.Clear();
+						FarmCreated.Clear();
+						foreach (KeyValuePair<int, TlFarmRow> kv in db)
+						{
+							TlFarmRow r = kv.Value;
+							FarmNames[r.FarmUnique] = r.Name ?? "";
+							FarmPublicFlags[r.FarmUnique] = r.Public;
+							FarmTalkingFlags[r.FarmUnique] = r.Talking;
+							FarmMaxUsers[r.FarmUnique] = r.MaxUsers;
+							if (r.CreatedUnixMs > 0)
+							{
+								FarmCreated[r.FarmUnique] = (ulong)r.CreatedUnixMs;
+							}
+						}
+					}
+					TlLog.Info("farm state: db rows=" + rows + " (authoritative, ini ignored)");
+					return;
+				}
+				int migrated = 0;
+				List<TlFarmRow> snapshot = new List<TlFarmRow>();
+				lock (FarmStateLock)
+				{
+					foreach (int id in FarmNames.Keys)
+					{
+						snapshot.Add(FarmRowOf(id));
+					}
+				}
+				foreach (TlFarmRow r in snapshot)
+				{
+					Database.UpsertFarm(r);
+					migrated++;
+				}
+				if (migrated > 0)
+				{
+					TlLog.Info("farmstate.ini migrated to tbluserfarm: " + migrated + " farm(s)");
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm state db failed: " + ex.Message);
+			}
+		}
+
+		// Caller must hold FarmStateLock (or accept a torn read).
+		private static TlFarmRow FarmRowOf(int id)
+		{
+			TlFarmRow r = new TlFarmRow();
+			r.FarmUnique = id;
+			string nm;
+			FarmNames.TryGetValue(id, out nm);
+			r.Name = nm ?? "";
+			bool pub;
+			r.Public = !FarmPublicFlags.TryGetValue(id, out pub) || pub;
+			bool talk;
+			r.Talking = FarmTalkingFlags.TryGetValue(id, out talk) && talk;
+			int maxUsers;
+			r.MaxUsers = FarmMaxUsers.TryGetValue(id, out maxUsers) ? maxUsers : FarmMaxPlayers;
+			ulong created;
+			r.CreatedUnixMs = FarmCreated.TryGetValue(id, out created) ? (long)created : 0L;
+			return r;
 		}
 
 		private static void SaveFarmState()
 		{
+			// v58 -- 除了写 ini，还要 upsert 进 tbluserfarm。
+			List<TlFarmRow> snap = new List<TlFarmRow>();
 			try
 			{
 				List<string> lines = new List<string>();
@@ -5530,6 +5647,7 @@ namespace TalesLand
 							created = 0;
 						}
 						lines.Add(id + "=" + EscapeFarmText(nm) + "|" + (pub ? "1" : "0") + "|" + (talk ? "1" : "0") + "|" + maxUsers + "|" + created);
+						snap.Add(FarmRowOf(id));
 					}
 				}
 				File.WriteAllLines(FarmStatePath, lines.ToArray());
@@ -5537,6 +5655,20 @@ namespace TalesLand
 			catch (Exception ex)
 			{
 				TlLog.Info("farm state save failed: " + ex.Message);
+			}
+			if (Database != null && snap.Count > 0)
+			{
+				try
+				{
+					foreach (TlFarmRow r in snap)
+					{
+						Database.UpsertFarm(r);
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("farm state db save failed: " + ex.Message);
+				}
 			}
 		}
 
@@ -5780,20 +5912,50 @@ namespace TalesLand
 
 		private static byte[] FarmInfo(int unique, string name, bool silent)
 		{
-			// 334 sub = 18. Client parse site 0x950A71:
-			//   U32 result          -- must be 0, otherwise it reads one more U32
-			//                          and reports a failure instead of the farm
-			//   Farm struct         -- deserialized by 0x919970
-			//   U8 flag             -- 0 = also fire the "my farm changed" notify
-			//                          (vtable +0x5F8), non-zero = silent
-			// The reply used to carry sub 24, which the client dispatches to a
-			// completely different handler (idx 9 -> 0x95109E), so myFarm was
-			// never populated no matter how many times we sent it.
+			// ==============================================================
+			// v57 -- 信封从 sub 18 换成 sub 24（FARM_GET_MY_FARM_INFO_OK）。
+			//
+			// 旧注释说「sub 24 走的是完全不同的 handler，所以 myFarm 填不进去」
+			// —— 这条结论是错的。实测两个解析点：
+			//
+			//   idx 6 = 0x950A71  sub 18 FARM_CREATE_FARM_FAILED
+			//     U32 result
+			//     Farm struct -> 先解析到临时对象，再 0x59A510 拷贝进 myFarm
+			//     U8 flag     -> flag==0 触发 vtable+0x5F8
+			//                    = 「ファームを作成するのに成功しました。」弹窗
+			//
+			//   idx 9 = 0x95109E  sub 24 FARM_GET_MY_FARM_INFO_OK      ★
+			//     U32 result  (0=成功；非 0 会再读一个 U32 走 +0x670 失败分支)
+			//     Farm struct -> 0x919970 **直接写进 myFarm(singleton+0xA8D8)**
+			//     call vtable+0x66C(edi=&myFarm)   <- 把 myFarm 交给农场管理器
+			//                                         刷新已打开窗口的副本
+			//     没有尾部 flag 字节
+			//
+			// 关键差别就在最后那一行：sub 24 会把 &myFarm 推给 vtable+0x66C，
+			// 农场窗口因此能刷新自己那份副本（窗口创建时 0x80508C 拷的
+			// [esi+0x40]）。sub 18 推的是 +0x5F8，那是「农场变了」的提示，
+			// 不刷新副本。副本里 farmUnique 一直是 0 -> 点「Myファームに入る」
+			// 走 0x805AFF 无农场分支 -> 0x805B47 -> 0x804B10 ->
+			// 去开 gui\Farm\FarmTicketBuy.gui -> 这个 gui 在任何 pkg 里都没有
+			// -> 「ユーザーインターフェイスを作成することができません。
+			//     gui\Farm\FarmTicketBuy.gui: Cannot open file!」
+			//
+			// friendopt.ini: farmenv=24 (默认) / farmenv=18 (退回旧信封)
+			// ==============================================================
+			int env = 24;
+			if (FriendOpt("farmenv", "24").Trim() == "18")
+			{
+				env = 18;
+			}
 			TlWriter body = TlWriter.Bare(80);
 			body.U32(0);
 			WriteFarm(body, unique, name);
-			body.Bool(silent);
-			return FarmWrap(FarmMyFarmInfoAck, body.Payload());
+			if (env == 18)
+			{
+				body.Bool(silent);
+				return FarmWrap(FarmMyFarmInfoAck, body.Payload());
+			}
+			return FarmWrap((int)TlFarmPacket.FARM_GET_MY_FARM_INFO_OK, body.Payload());
 		}
 
 		// Several farm commands carry a farmUnique field in which the client

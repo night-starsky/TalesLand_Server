@@ -17,6 +17,25 @@ namespace TalesLand
 		public long ExpireUnix;
 	}
 
+	/// <summary>
+	/// One row of tbluserfarm (v58). Mirrors farmstate.ini's
+	/// id=name|public|talking|max|created plus the columns the retail farm
+	/// tables carried (owner, notice, password, map type).
+	/// </summary>
+	public sealed class TlFarmRow
+	{
+		public int FarmUnique;
+		public int OwnerNum;
+		public string Name = "";
+		public bool Public = true;
+		public bool Talking;
+		public int MaxUsers = 20;
+		public long CreatedUnixMs;
+		public string Notice = "";
+		public string Password = "";
+		public int MapType;
+	}
+
 	public sealed class TlCapsulePrize
 	{
 		public int Index;
@@ -888,6 +907,109 @@ namespace TalesLand
 				cmd.Parameters.AddWithValue("@u", userNum);
 				cmd.Parameters.AddWithValue("@q", questNum);
 				return cmd.ExecuteNonQuery() > 0;
+			}
+		}
+
+		// ==================================================================
+		// v58 -- 农场数据表 tbluserfarm
+		//
+		// 农场原本只存在 farmstate.ini（id=name|public|talking|max|created）。
+		// 用户指出「农场这种问题，就是缺数据表」，这里按 v53（tbluserquest）
+		// 的同一套做法补上：DB 优先，ini 只做一次性迁移与兼容回写。
+		// ==================================================================
+		public void EnsureFarmSchema()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"CREATE TABLE IF NOT EXISTS `tbluserfarm` (" +
+				"`fdFarmUnique` BIGINT NOT NULL," +
+				"`fdOwnerNum` BIGINT NOT NULL DEFAULT 0," +
+				"`fdName` VARCHAR(64) NOT NULL DEFAULT ''," +
+				"`fdPublic` TINYINT NOT NULL DEFAULT 1," +
+				"`fdTalking` TINYINT NOT NULL DEFAULT 0," +
+				"`fdMaxUsers` INT NOT NULL DEFAULT 20," +
+				"`fdCreatedUnixMs` BIGINT NOT NULL DEFAULT 0," +
+				"`fdNotice` VARCHAR(255) NOT NULL DEFAULT ''," +
+				"`fdPassword` VARCHAR(32) NOT NULL DEFAULT ''," +
+				"`fdMapType` INT NOT NULL DEFAULT 0," +
+				"`fdUpdateTime` DATETIME NULL," +
+				"PRIMARY KEY (`fdFarmUnique`)," +
+				"KEY `idx_owner` (`fdOwnerNum`)" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", c))
+			{
+				cmd.ExecuteNonQuery();
+			}
+		}
+
+		public long FarmRowCount()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand("SELECT COUNT(*) FROM `tbluserfarm`", c))
+			{
+				return Convert.ToInt64(cmd.ExecuteScalar());
+			}
+		}
+
+		/// <summary>
+		/// All farm rows, keyed by farmUnique. OwnerNum is 0 when unknown.
+		/// </summary>
+		public Dictionary<int, TlFarmRow> LoadFarms()
+		{
+			Dictionary<int, TlFarmRow> rows = new Dictionary<int, TlFarmRow>();
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT `fdFarmUnique`,`fdOwnerNum`,`fdName`,`fdPublic`,`fdTalking`," +
+				"`fdMaxUsers`,`fdCreatedUnixMs`,`fdNotice`,`fdPassword`,`fdMapType` " +
+				"FROM `tbluserfarm`", c))
+			using (MySqlDataReader rd = cmd.ExecuteReader())
+			{
+				while (rd.Read())
+				{
+					TlFarmRow row = new TlFarmRow();
+					row.FarmUnique = Convert.ToInt32(rd.GetValue(0));
+					row.OwnerNum = Convert.ToInt32(rd.GetValue(1));
+					row.Name = rd.IsDBNull(2) ? "" : rd.GetString(2);
+					row.Public = Convert.ToInt32(rd.GetValue(3)) != 0;
+					row.Talking = Convert.ToInt32(rd.GetValue(4)) != 0;
+					row.MaxUsers = Convert.ToInt32(rd.GetValue(5));
+					row.CreatedUnixMs = Convert.ToInt64(rd.GetValue(6));
+					row.Notice = rd.IsDBNull(7) ? "" : rd.GetString(7);
+					row.Password = rd.IsDBNull(8) ? "" : rd.GetString(8);
+					row.MapType = Convert.ToInt32(rd.GetValue(9));
+					rows[row.FarmUnique] = row;
+				}
+			}
+			return rows;
+		}
+
+		public void UpsertFarm(TlFarmRow row)
+		{
+			if (row == null || row.FarmUnique <= 0)
+			{
+				return;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"INSERT INTO `tbluserfarm` (`fdFarmUnique`,`fdOwnerNum`,`fdName`,`fdPublic`," +
+				"`fdTalking`,`fdMaxUsers`,`fdCreatedUnixMs`,`fdNotice`,`fdPassword`,`fdMapType`,`fdUpdateTime`) " +
+				"VALUES (@u,@o,@n,@p,@t,@m,@c,@no,@pw,@mt,NOW()) " +
+				"ON DUPLICATE KEY UPDATE `fdOwnerNum`=VALUES(`fdOwnerNum`),`fdName`=VALUES(`fdName`)," +
+				"`fdPublic`=VALUES(`fdPublic`),`fdTalking`=VALUES(`fdTalking`)," +
+				"`fdMaxUsers`=VALUES(`fdMaxUsers`),`fdCreatedUnixMs`=VALUES(`fdCreatedUnixMs`)," +
+				"`fdNotice`=VALUES(`fdNotice`),`fdPassword`=VALUES(`fdPassword`)," +
+				"`fdMapType`=VALUES(`fdMapType`),`fdUpdateTime`=NOW()", c))
+			{
+				cmd.Parameters.AddWithValue("@u", row.FarmUnique);
+				cmd.Parameters.AddWithValue("@o", row.OwnerNum);
+				cmd.Parameters.AddWithValue("@n", row.Name ?? "");
+				cmd.Parameters.AddWithValue("@p", row.Public ? 1 : 0);
+				cmd.Parameters.AddWithValue("@t", row.Talking ? 1 : 0);
+				cmd.Parameters.AddWithValue("@m", row.MaxUsers);
+				cmd.Parameters.AddWithValue("@c", row.CreatedUnixMs);
+				cmd.Parameters.AddWithValue("@no", row.Notice ?? "");
+				cmd.Parameters.AddWithValue("@pw", row.Password ?? "");
+				cmd.Parameters.AddWithValue("@mt", row.MapType);
+				cmd.ExecuteNonQuery();
 			}
 		}
 
