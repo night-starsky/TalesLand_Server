@@ -5520,20 +5520,55 @@ namespace TalesLand
 		/// </summary>
 		private static byte[] FarmItemListBody(List<int> ids)
 		{
+			// 客户端 op27 解析点 0x951110：
+			//   read U32 count -> [esp+0x10]
+			//   loop: 0x75f190 默认构造行对象（esp+0x19C）
+			//         push 0x30 / read 0x30 bytes -> esp+0x1A0
+			//         0x943F10(&vector, &row)   push_back
+			//   0x943F10 里的扩容算术是 `imul 0x2AAAAAAB / sar 3 / shr 31`
+			//   = 除以 0x30，也就是元素大小 **48 字节** —— 我们写的行大小没错。
+			//   循环结束后 `call [edx+0x678](&vector)` 交给农场管理器渲染。
+			//
+			// 所以「倉庫全空」不是长度问题，而是 48 字节里的字段语义。
+			// 目前这版把 itemDescNum 同时放在 +0x00 和 +0x08，+0x04/+0x10 填 -1。
+			// 用 friendopt.ini 的 farmitemrow 可以在不重编译的情况下换字段含义：
+			//   a (默认) id, -1, id, 0, -1, 0 x7
+			//   b        id, -1, id, 1, -1, 0 x7    <- 把 +0x0C 当「数量」
+			//   c        seq, id, id, 1, 0,  0 x7    <- 把 +0x00 当序号、+0x10 当 0
 			int n = ids == null ? 0 : ids.Count;
+			string variant = FriendOpt("farmitemrow", "a").Trim().ToLowerInvariant();
 			TlWriter w = TlWriter.Bare(4 + n * 48);
 			w.U32(n);
 			for (int i = 0; i < n; i++)
 			{
 				uint id = (uint)ids[i];
-				w.U32(id);                              // +0x00
-				w.U32(0xFFFFFFFFu);                     // +0x04
-				w.U32(id);                              // +0x08  key field
-				w.U32(0);                               // +0x0C  bool
-				w.U32(0xFFFFFFFFu);                     // +0x10
-				w.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);   // +0x14..+0x2C
+				if (variant == "b")
+				{
+					w.U32(id).U32(0xFFFFFFFFu).U32(id).U32(1).U32(0xFFFFFFFFu)
+					 .U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);
+				}
+				else if (variant == "c")
+				{
+					w.U32((uint)i).U32(id).U32(id).U32(1).U32(0)
+					 .U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);
+				}
+				else
+				{
+					w.U32(id);                              // +0x00
+					w.U32(0xFFFFFFFFu);                     // +0x04
+					w.U32(id);                              // +0x08  key field
+					w.U32(0);                               // +0x0C  bool
+					w.U32(0xFFFFFFFFu);                     // +0x10
+					w.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);   // +0x14..+0x2C
+				}
 			}
-			return w.Payload();
+			byte[] body = w.Payload();
+			if (n > 0 && FarmDiag())
+			{
+				TlLog.Info("farm item list row variant=" + variant + " len=" + body.Length
+					+ " hex=" + HexOf(body, 0, Math.Min(body.Length, 4 + 48)));
+			}
+			return body;
 		}
 
 		private static void EnsureFarmState()
