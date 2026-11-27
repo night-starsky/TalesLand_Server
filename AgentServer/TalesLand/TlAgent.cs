@@ -2541,6 +2541,35 @@ namespace TalesLand
 				// 格式：U32 count + count × 24 字节（见 QuestInfoBody 的注释）。
 				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_QUEST_INFO_EX_OK)
 					.Bytes(QuestInfoBody(session)).Payload());
+
+				// FROZEN v47 -- 344 之后补发「接取 + 完成」。
+				//
+				// ★ 为什么必须服务端主动推：
+				//   客户端根本没有「主动上报任务完成」的路径。全 exe 里
+				//   push 0x17B(379) 只有 0x59EE5B 一处，而 0x59EE10 这个
+				//   分派函数地址在整个 .text/.rdata 里零引用（死代码）。
+				//   客户端侧 379 永远不会发出来，所以只能服务端替它判定。
+				//
+				// ★ 为什么数据库里没有进度：
+				//   userinfogame 只有 fdExp/fdGameMoney/fdLadderPoint/
+				//   fdAvatarCharacterSettingNum/fdLikeable 五列，全库
+				//   show tables 里也只有 essennewquest* 这些静态配置表，
+				//   没有任何 user quest 进度表 —— 这正是「每次登录任务 100
+				//   都变成可接状态」的根因。
+				//
+				// ★ 顺序：先 371(START_NEW_QUEST_OK) 再 380(COMPLETE_NEW_QUEST_OK)。
+				//   客户端的 380 handler 是 [任务管理器]->vtable[0x1FC](questNum)，
+				//   它会刷新任务管理器并重画右上角书图标。
+				//
+				// 关闭方式：friendopt.ini 里 questinfo=off（QuestBookNum 返回 0）。
+				int bookQuest = QuestBookNum();
+				if (bookQuest > 0)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
+					Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
+					CompleteQuestOf(session.AccountId ?? 0, bookQuest);
+					TlLog.Info("quest book auto accept+complete " + bookQuest);
+				}
 				return;
 			}
 			if (op == (int)TlAgentPacket.ANNIVERSARY_OBJECT_VALUE_REQ)
@@ -4887,6 +4916,19 @@ namespace TalesLand
 				}
 			}
 			return new List<int>();
+		}
+
+		// FROZEN v47 -- questinfo 里那个「书任务」的编号；0 = 不补发。
+		// 只有写成具体数字才补发；off/none/all/空 一律返回 0（保持旧行为）。
+		private static int QuestBookNum()
+		{
+			string mode = FriendOpt("questinfo", "100").Trim().ToLowerInvariant();
+			if (mode.Length == 0 || mode == "off" || mode == "0" || mode == "none" || mode == "all")
+			{
+				return 0;
+			}
+			int q;
+			return int.TryParse(mode, out q) && q > 0 ? q : 0;
 		}
 
 		// 344 body. See the block comment above for the layout.
