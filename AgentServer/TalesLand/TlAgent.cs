@@ -2569,9 +2569,36 @@ namespace TalesLand
 				int bookQuest = QuestBookNum();
 				if (bookQuest > 0)
 				{
-					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
-					Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
-					CompleteQuestOf(session.AccountId ?? 0, bookQuest);
+					int acct = session.AccountId ?? 0;
+
+					// FROZEN v51 -- 371+380 只在这个账号【第一次】完成时补发一次。
+					//
+					// ★ 为什么必须加这个闸门：
+					//   371(START_NEW_QUEST_OK) / 380(COMPLETE_NEW_QUEST_OK) 会让
+					//   客户端弹「テイルズブックの支給を受ける クエスト完了」。
+					//   而 343(GET_QUEST_INFO_EX_REQ) 大约每 20 秒就被问一次，
+					//   客户端登录时任务状态又是全新的，于是 v47..v50 的写法
+					//   等价于「每次登录都重放一遍新手任务完成」，用户得反复点确认。
+					//
+					// ★ 判据用 queststate.ini 里已有的完成记录（v46 就在写）：
+					//   没记录 -> 发 371+380（弹一次）+ 落盘
+					//   有记录 -> 跳过 371+380。任务显示为「已完成」靠的是 344
+					//             里那条 state=2 的记录（QuestInfoBody），不依赖 380。
+					//
+					// ★ 书图标点亮靠的是下面的 512，跟 371/380 无关，
+					//   所以跳过 371/380 不会让图标变灰。
+					bool firstTime = !CompletedQuestsOf(acct).Contains(bookQuest);
+					if (firstTime)
+					{
+						Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
+						Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
+						CompleteQuestOf(acct, bookQuest);
+						TlLog.Info("quest book accept+complete " + bookQuest + " (first time, popup once)");
+					}
+					else
+					{
+						TlLog.Info("quest book already completed " + bookQuest + " (no popup)");
+					}
 
 					// FROZEN v50 -- 任务完成后发「综合奖励」，用奖励类型 800 点亮门禁位。
 					// 原理见 BookFlag() 上方那段反汇编注释。
@@ -2586,6 +2613,8 @@ namespace TalesLand
 					//   所以正确的粒度是「每条连接一次」：Session 对象是 Run() 里
 					//   每 accept 一个连接就 new 一个，天然等价于「每次登录一次」。
 					//   343 大约每 20 秒会被问一次，靠这个 flag 只发第一次。
+					//   512 不会弹窗（奖励类型 800 在 UI 那侧没有可渲染项），
+					//   所以每次登录静默补一次是完全无感的。
 					//
 					//   顺带解释「v48 时删 bookstate.ini 也没用」的原因：那份实现
 					//   把已发放账号放在进程内静态集合里，只在启动时读一次文件；
@@ -2596,7 +2625,6 @@ namespace TalesLand
 					if (bookFlag != 0 && !session.BookRewardSent)
 					{
 						session.BookRewardSent = true;
-						int acct = session.AccountId ?? 0;
 						byte[] rewardBody = IntegratedRewardBody(0u, 0x320, unchecked((int)bookFlag));
 						Send(stream, link, new TlWriter((int)TlAgentPacket.INEGRATED_REWARD_GIVE_REWARD_OK)
 							.Bytes(rewardBody).Payload());
@@ -2604,7 +2632,6 @@ namespace TalesLand
 							+ " account=" + acct
 							+ " body=" + BitConverter.ToString(rewardBody).Replace("-", ""));
 					}
-					TlLog.Info("quest book auto accept+complete " + bookQuest);
 				}
 				return;
 			}
