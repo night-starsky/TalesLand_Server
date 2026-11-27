@@ -5660,14 +5660,31 @@ namespace TalesLand
 			//   +0x14 i32 559370416   <- 魔数
 			//   +0x18 i64 ExpireDateTime
 			//   +0x20..+0x2C 四个 0
-			// friendopt.ini 开关：
+			// friendopt.ini 开关（**全部热读取**，改完直接再开一次倉庫就生效）：
 			//   farmitemrow=m  （默认）魔数 + 2099 到期
 			//   farmitemrow=m0 魔数 + 到期 0
 			//   farmitemrow=a/b/c  保留 v62 旧布局做对照（都不带魔数）
-			//   farmitemmap=0   关掉「头像道具号 -> 农场道具号」翻译（默认开）
+			//   farmitemmap=0   原样发头像道具号（v66 之后默认）
+			//   farmitemmap=1   翻成农场道具号（1..195）
+			//   farmitemcell=ff （默认）+0x0C/+0x10 填 -1，跟客户端默认构造一致
+			//   farmitemcell=0  +0x0C/+0x10 填 0
+			//   farmitemcell=mix +0x0C=-1 / +0x10=0
 			int n = ids == null ? 0 : ids.Count;
 			string variant = FriendOpt("farmitemrow", "m").Trim().ToLowerInvariant();
-			bool mapDesc = FriendOpt("farmitemmap", "1") != "0";
+			// v66 -- 证据全部指向「行里是头像道具号」：分类表按
+			// tblavataritemdesc.fdItemCategory 过滤（1616=500003、1650=530002），
+			// tblgamefarmmodelinfo / tblgamefarmitemattr /
+			// essennewfarmcollectioninfo 也都按头像道具号索引，只有
+			// tblfarmitem 那张「摆放几何」表用 1..195。所以默认不翻译。
+			bool mapDesc = FriendOpt("farmitemmap", "0") == "1";
+			string cell = FriendOpt("farmitemcell", "ff").Trim().ToLowerInvariant();
+			uint cellA = cell == "0" ? 0u : 0xFFFFFFFFu;
+			uint cellB = cell == "ff" ? 0xFFFFFFFFu : 0u;
+			if (cell == "mix")
+			{
+				cellA = 0xFFFFFFFFu;
+				cellB = 0u;
+			}
 			// v63 -- 0 号 itemDescNum 一律不写（见 FarmItemsOf 的注释）。
 			// v66 -- 顺便把头像道具号翻成农场道具号（客户端按后者查表）。
 			List<int> valid = new List<int>(n);
@@ -5728,8 +5745,8 @@ namespace TalesLand
 				{
 					w.U64((ulong)(i + 1));                  // +0x00  i64 FarmItemID
 					w.U32(id);                              // +0x08  ItemDescNum
-					w.U32(0);                               // +0x0C  Exp
-					w.U32(0);                               // +0x10  View
+					w.U32(cellA);                           // +0x0C  Exp / CellPos
+					w.U32(cellB);                           // +0x10  View / CellSize
 					w.U32(FarmItemRowMagic);                // +0x14  魔数
 					w.U64(expire);                          // +0x18  i64 ExpireDateTime
 					w.U32(0).U32(0).U32(0).U32(0);          // +0x20..+0x2C
@@ -5738,7 +5755,8 @@ namespace TalesLand
 			byte[] body = w.Payload();
 			if (n > 0 && FarmDiag())
 			{
-				TlLog.Info("farm item list row variant=" + variant + " len=" + body.Length
+				TlLog.Info("farm item list row variant=" + variant + " cell=" + cell
+					+ " map=" + (mapDesc ? 1 : 0) + " len=" + body.Length
 					+ " hex=" + HexOf(body, 0, Math.Min(body.Length, 4 + 48)));
 			}
 			return body;
