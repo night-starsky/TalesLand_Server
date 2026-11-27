@@ -338,6 +338,44 @@ namespace TalesLand
 		// wrote 0 there and the whole list was dropped -> empty warehouse.
 		private const uint FarmItemRowMagic = 559370416u;
 
+		// v66 -- 头像道具号 -> 农场道具号。客户端 tblFarmItem 的键是后者
+		// （1..195），前者是 1613..3386 那一套。见 TlDb.FarmItemDescMap 的注释。
+		private static Dictionary<int, int> _farmItemDescMap;
+		private static readonly object FarmItemDescMapLock = new object();
+
+		private static void LoadFarmItemDescMap()
+		{
+			if (_farmItemDescMap != null || Database == null)
+			{
+				return;
+			}
+			lock (FarmItemDescMapLock)
+			{
+				if (_farmItemDescMap != null)
+				{
+					return;
+				}
+				Dictionary<int, int> map = Database.FarmItemDescMap();
+				_farmItemDescMap = map;
+				TlLog.Info("tblfarmitem map rows=" + map.Count);
+			}
+		}
+
+		/// <summary>
+		/// 把库里存的道具号翻成客户端要的农场道具号。
+		/// 已经落在 1..195 里的原样返回（重复翻译是幂等的）；
+		/// 查不到的也原样返回，至少不会把行弄丢。
+		/// </summary>
+		private static int FarmItemDescOf(int itemDescNum)
+		{
+			if (_farmItemDescMap == null || itemDescNum <= 0)
+			{
+				return itemDescNum;
+			}
+			int mapped;
+			return _farmItemDescMap.TryGetValue(itemDescNum, out mapped) ? mapped : itemDescNum;
+		}
+
 		/// <summary>
 		/// Farm rental deadline in unix milliseconds - the unit client 0x805720
 		/// (MyFarmJoin) compares against its own 64-bit clock. This is what
@@ -5626,16 +5664,38 @@ namespace TalesLand
 			//   farmitemrow=m  （默认）魔数 + 2099 到期
 			//   farmitemrow=m0 魔数 + 到期 0
 			//   farmitemrow=a/b/c  保留 v62 旧布局做对照（都不带魔数）
+			//   farmitemmap=0   关掉「头像道具号 -> 农场道具号」翻译（默认开）
 			int n = ids == null ? 0 : ids.Count;
 			string variant = FriendOpt("farmitemrow", "m").Trim().ToLowerInvariant();
+			bool mapDesc = FriendOpt("farmitemmap", "1") != "0";
 			// v63 -- 0 号 itemDescNum 一律不写（见 FarmItemsOf 的注释）。
+			// v66 -- 顺便把头像道具号翻成农场道具号（客户端按后者查表）。
 			List<int> valid = new List<int>(n);
 			for (int k = 0; k < n; k++)
 			{
-				if (ids[k] > 0)
+				int one = ids[k];
+				if (one <= 0)
 				{
-					valid.Add(ids[k]);
+					continue;
 				}
+				if (mapDesc && _farmItemDescMap != null && _farmItemDescMap.Count > 0)
+				{
+					int fd;
+					if (_farmItemDescMap.TryGetValue(one, out fd))
+					{
+						valid.Add(fd);
+						continue;
+					}
+					// 1..195 是农场道具号本身（已经是目标空间），原样保留；
+					// 其余查不到映射的**整行丢掉** —— v64 的教训是客户端
+					// 遇到一条解不出来的行会把整份列表扔掉。
+					if (one <= 195)
+					{
+						valid.Add(one);
+					}
+					continue;
+				}
+				valid.Add(one);
 			}
 			ids = valid;
 			n = ids.Count;
@@ -5743,6 +5803,8 @@ namespace TalesLand
 			}
 			// v58 -- ini 读完再去数据库对齐（DB 优先，空库时把 ini 迁移上去）。
 			LoadFarmStateFromDb();
+			// v66 -- 头像道具号 -> 农场道具号（tblfarmitem），一次加载。
+			LoadFarmItemDescMap();
 		}
 
 		// ==================================================================

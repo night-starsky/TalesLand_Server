@@ -827,6 +827,47 @@ namespace TalesLand
 		}
 
 		// ==================================================================
+		// v66 -- 农场道具的两个 id 空间。
+		//
+		// 客户端 `script\tblfarmitem.txt`（在 tr4.pkg 里，195 行）是
+		//   fdFarmItemDesc, fdAvatarItemDescNum, fdFarmItemPosition, fdLayerNum,
+		//   fdWidth, fdHeight, fdBlockPosX, fdBlockPosY, fdBlockWidth, fdBlockHeight
+		// 也就是「农场道具号 1..195」和「头像道具号 1613..3386」是两套编号：
+		//   4 <-> 1616（背景）  38 <-> 1650  39 <-> 1651  41 <-> 1653（栽培植物）
+		// 客户端 op27/op30 的行里那个 ItemDescNum 走的是 **fdFarmItemDesc**，
+		// 因为 3D 模型表 tblgamefarmmodelinfo 和分类表都按它索引。
+		// 我们之前一直写头像道具号（1650），客户端查不到就整行丢掉 ->
+		// 「倉庫全空」。库里 tblfarmitem 就是这张映射表，直接用。
+		// ==================================================================
+		public Dictionary<int, int> FarmItemDescMap()
+		{
+			Dictionary<int, int> map = new Dictionary<int, int>();
+			try
+			{
+				using (MySqlConnection c = Open())
+				using (MySqlCommand cmd = new MySqlCommand(
+					"SELECT fdAvatarItemDescNum, fdFarmItemDesc FROM tblfarmitem", c))
+				using (MySqlDataReader rd = cmd.ExecuteReader())
+				{
+					while (rd.Read())
+					{
+						int avatar = rd.GetInt32(0);
+						int farm = rd.GetInt32(1);
+						if (avatar > 0 && farm > 0 && !map.ContainsKey(avatar))
+						{
+							map.Add(avatar, farm);
+						}
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				Console.WriteLine("farm item desc map failed: " + ex.Message);
+			}
+			return map;
+		}
+
+		// ==================================================================
 		// FROZEN v53 -- 任务进度落库（v46..v52 是写在 queststate.ini 里的）。
 		//
 		// ★ 为什么要搬进 DB：
