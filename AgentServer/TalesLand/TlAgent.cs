@@ -2621,17 +2621,10 @@ namespace TalesLand
 					//   运行中删文件对内存无效，而且每次发放还会把文件重新写回。
 					//   v50 已经把那套代码整段删掉，不再读写 bookstate.ini，
 					//   文件留着也没影响，可以直接删。
-					uint bookFlag = BookFlag();
-					if (bookFlag != 0 && !session.BookRewardSent)
-					{
-						session.BookRewardSent = true;
-						byte[] rewardBody = IntegratedRewardBody(0u, 0x320, unchecked((int)bookFlag));
-						Send(stream, link, new TlWriter((int)TlAgentPacket.INEGRATED_REWARD_GIVE_REWARD_OK)
-							.Bytes(rewardBody).Payload());
-						TlLog.Info("talesbook unlock reward sent flag=0x" + bookFlag.ToString("X")
-							+ " account=" + acct
-							+ " body=" + BitConverter.ToString(rewardBody).Replace("-", ""));
-					}
+					// 门禁位在客户端内存，重登会清零，所以每次登录都要静默补一次。
+					// v52 起这个动作提前到「マイキャラクター」界面（myroom kind 5）就做了，
+					// 这里只是兜底：万一某个登录路径没经过 kind 5，343 还能补上。
+					SendBookUnlock(stream, link, session, "questinfo");
 				}
 				return;
 			}
@@ -3552,6 +3545,9 @@ namespace TalesLand
 				}
 				Send(stream, link, MyRoomAck(6, cardsBody.Payload()));
 				TlLog.Info("myroom kind 5 -> cards " + cards.Count);
+				// FROZEN v52 -- 「マイキャラクター」界面一出现就点亮童话书，
+				// 不用等 343（那要再等 11 秒、等进大厅）。详见 SendBookUnlock 上方注释。
+				SendBookUnlock(stream, link, session, "myroom5");
 				return;
 			}
 			if (kind == (int)TlMyRoomPacket.TROPHY_LIST_REQ)
@@ -5094,6 +5090,45 @@ namespace TalesLand
 			w.U8(0);
 			w.U8(0);
 			return w.Payload();
+		}
+
+		// ==================================================================
+		// FROZEN v52 -- 静默点亮童话书门禁位（opcode 512 / 奖励类型 800）。
+		//
+		// ★ 为什么要提前到 myroom kind 5 就发：
+		//   343（QUEST_INFO_REQ）是「进游戏大厅之后」才被客户端问的，
+		//   实测时序：login 22:39:25 -> myroom kind 5 22:39:30 -> 343 22:39:41。
+		//   也就是图标要等 11 秒、等大厅 UI 建好才变亮。
+		//   而「マイキャラクター」界面（kind 5）在选角后 5 秒就来了，
+		//   这时候客户端单例 0xCB0DC0 已经构造完成（懒初始化在登录早期就跑过），
+		//   512 的 handler 0x95FA1A 能正常写 [+0xAA18]，所以提前发是安全的。
+		//
+		// ★ 为什么 343 那边还留着调用：
+		//   有些登录路径（比如断线重连、直接跳大厅）可能不经过 kind 5，
+		//   那边靠 session.BookRewardSent 兜底，同一连接不会重复发。
+		//
+		// ★ 关掉：friendopt.ini 里 bookflag=off（或 =0），本方法直接返回。
+		// ==================================================================
+		private static void SendBookUnlock(NetworkStream stream, TlLink link, Session session, string reason)
+		{
+			uint bookFlag = BookFlag();
+			if (bookFlag == 0)
+			{
+				return;
+			}
+			if (session.BookRewardSent)
+			{
+				// 同一连接已经发过（比如 kind 5 已经点亮，343 又来问一次）
+				return;
+			}
+			session.BookRewardSent = true;
+			byte[] rewardBody = IntegratedRewardBody(0u, 0x320, unchecked((int)bookFlag));
+			Send(stream, link, new TlWriter((int)TlAgentPacket.INEGRATED_REWARD_GIVE_REWARD_OK)
+				.Bytes(rewardBody).Payload());
+			TlLog.Info("talesbook unlock reward sent flag=0x" + bookFlag.ToString("X")
+				+ " account=" + (session.AccountId ?? 0)
+				+ " via=" + reason
+				+ " body=" + BitConverter.ToString(rewardBody).Replace("-", ""));
 		}
 
 		// FROZEN v47 -- questinfo 里那个「书任务」的编号；0 = 不补发。
