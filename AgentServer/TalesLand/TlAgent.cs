@@ -2568,8 +2568,9 @@ namespace TalesLand
 				//   客户端的 380 handler 是 [任务管理器]->vtable[0x1FC](questNum)，
 				//   它会刷新任务管理器并重画右上角书图标。
 				//
-				// 关闭方式：friendopt.ini 里 questinfo=off（QuestBookNum 返回 0）。
-				int bookQuest = QuestBookNum();
+				// FROZEN v54 -- 任务号固定 100，不再从 friendopt.ini 读。
+				// 详见 BookQuestNum 常量处的说明。
+				int bookQuest = BookQuestNum;
 				if (bookQuest > 0)
 				{
 					int acct = session.AccountId ?? 0;
@@ -2605,7 +2606,7 @@ namespace TalesLand
 					}
 
 					// FROZEN v50 -- 任务完成后发「综合奖励」，用奖励类型 800 点亮门禁位。
-					// 原理见 BookFlag() 上方那段反汇编注释。
+					// 原理见 BookUnlockFlag 常量上方那段反汇编注释。
 					//
 					// ★★ v50 修正：必须【每次登录都发】，不能一个账号只发一次 ★★
 					//
@@ -2628,7 +2629,7 @@ namespace TalesLand
 					// 门禁位在客户端内存，重登会清零，所以每次登录都要静默补一次。
 					// v52 起这个动作提前到「マイキャラクター」界面（myroom kind 5）就做了，
 					// 这里只是兜底：万一某个登录路径没经过 kind 5，343 还能补上。
-					SendBookUnlock(stream, link, session, "questinfo");
+					SendBookUnlock(stream, link, session, "op343");
 				}
 				return;
 			}
@@ -4832,15 +4833,9 @@ namespace TalesLand
 		// tuple constructor), so those three are the identity fields and
 		// dword 3 is the state.
 		//
-		// friendopt.ini:  questinfo=100  (default) report quest 100 as completed
-		//                 questinfo=<n>  report quest <n> as completed
-		//                 questinfo=all  report every quest this account has
-		//                                actually completed on this server
-		//                 questinfo=off  keep the old bare U32(0) (icon stays grey)
-		// Read live on every request, so it can be flipped without a rebuild
-		// and without a restart - the client asks again at login. If the client
-		// ever misbehaves at login, set questinfo=off and relog: that restores
-		// byte-for-byte the old reply.
+		// FROZEN v54 -- 曾经这里是 friendopt.ini 的 questinfo 开关
+		// (off / all / <n>)，现在全部收掉，固定回「任务 100 已完成」。
+		// 理由见 BookQuestNum 常量与 QuestInfoBody 上方注释。
 		// ------------------------------------------------------------------
 		// ==================================================================
 		// FROZEN v53 -- 任务进度：DB 为准（表 tbluserquest），ini 只做一次性迁移。
@@ -5069,35 +5064,22 @@ namespace TalesLand
 		//   所以粒度是「每条连接一次」（Session.BookRewardSent），
 		//   而不是 v48 那种「每个账号一次」—— 后者会导致重登后图标又变灰。
 		//
-		// ★ 关掉：friendopt.ini 里 bookflag=off（或 =0），回到 v47 行为。
+		// ★ FROZEN v54 -- 这条通路已验证可用，不再读 friendopt.ini。
+		//
+		//   v48..v53 是从 friendopt.ini 读 bookflag / questinfo 的，隐患是：
+		//   这两个键一旦被误删、误改成 0/off/空，童话书就退回灰色，
+		//   而且现场几乎看不出来（日志里只是少了一行 reward sent）。
+		//   既然行为已经确认（v52 起「マイキャラクター」界面就点亮），
+		//   就把值焊死在源码里，运行时可编辑的文件不再是这条通路的开关。
+		//
+		//   要改行为只能改这两个常量再重新编译 —— 这是故意的：
+		//   「一次配错就整个功能消失」的开关不该留在 ini 里。
 		// ==================================================================
-		// friendopt.ini: bookflag = 要 OR 进门禁字节的位掩码。
-		//   0x20 / 32 = 默认（反汇编出来的童话书位）
-		//   off / none / 0 / 空 = 不发 512，回到 v47 行为
-		// 支持 0x 前缀十六进制与十进制。读不到就用 0x20。
-		private static uint BookFlag()
-		{
-			string v = FriendOpt("bookflag", "0x20").Trim();
-			if (v.Length == 0
-				|| v == "0"
-				|| string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)
-				|| string.Equals(v, "none", StringComparison.OrdinalIgnoreCase))
-			{
-				return 0u;
-			}
-			try
-			{
-				if (v.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-				{
-					return Convert.ToUInt32(v.Substring(2), 16);
-				}
-				return Convert.ToUInt32(v, 10);
-			}
-			catch (Exception)
-			{
-				return 0x20u;
-			}
-		}
+		// 门禁字节 [+0xAA18] 要 OR 进去的位。0x20 = 童话书（反汇编实测）。
+		private const uint BookUnlockFlag = 0x20u;
+
+		// 点亮童话书的新手任务号：「テイルズブックの支給を受ける」= 100。
+		private const int BookQuestNum = 100;
 
 		// opcode 512 的正文：sourceId + count + count × 24 字节 RewardInfo。
 		// 其余字段一律填构造器 0x8DDC90 的默认值，避免 UI 拿到未初始化数据。
@@ -5133,79 +5115,51 @@ namespace TalesLand
 		//   有些登录路径（比如断线重连、直接跳大厅）可能不经过 kind 5，
 		//   那边靠 session.BookRewardSent 兜底，同一连接不会重复发。
 		//
-		// ★ 关掉：friendopt.ini 里 bookflag=off（或 =0），本方法直接返回。
+		// ★ FROZEN v54 -- 不再有开关，见上方 BookUnlockFlag / BookQuestNum 的说明。
 		// ==================================================================
 		private static void SendBookUnlock(NetworkStream stream, TlLink link, Session session, string reason)
 		{
-			uint bookFlag = BookFlag();
-			if (bookFlag == 0)
-			{
-				return;
-			}
 			if (session.BookRewardSent)
 			{
 				// 同一连接已经发过（比如 kind 5 已经点亮，343 又来问一次）
 				return;
 			}
 			session.BookRewardSent = true;
-			byte[] rewardBody = IntegratedRewardBody(0u, 0x320, unchecked((int)bookFlag));
+			byte[] rewardBody = IntegratedRewardBody(0u, 0x320, unchecked((int)BookUnlockFlag));
 			Send(stream, link, new TlWriter((int)TlAgentPacket.INEGRATED_REWARD_GIVE_REWARD_OK)
 				.Bytes(rewardBody).Payload());
-			TlLog.Info("talesbook unlock reward sent flag=0x" + bookFlag.ToString("X")
+			TlLog.Info("talesbook unlock reward sent flag=0x" + BookUnlockFlag.ToString("X")
 				+ " account=" + (session.AccountId ?? 0)
 				+ " via=" + reason
 				+ " body=" + BitConverter.ToString(rewardBody).Replace("-", ""));
 		}
 
-		// FROZEN v47 -- questinfo 里那个「书任务」的编号；0 = 不补发。
-		// 只有写成具体数字才补发；off/none/all/空 一律返回 0（保持旧行为）。
-		private static int QuestBookNum()
-		{
-			string mode = FriendOpt("questinfo", "100").Trim().ToLowerInvariant();
-			if (mode.Length == 0 || mode == "off" || mode == "0" || mode == "none" || mode == "all")
-			{
-				return 0;
-			}
-			int q;
-			return int.TryParse(mode, out q) && q > 0 ? q : 0;
-		}
-
 		// 344 body. See the block comment above for the layout.
+		//
+		// ★ FROZEN v54 -- 固定回「任务 100，state=2（已完成）」一行。
+		//
+		//   v46..v53 这里有 questinfo=off/all/<n> 三种模式，现在全部收掉：
+		//   - off 是「关掉功能」的开关，误配就整条功能消失，不留；
+		//   - all 会把 DB 里所有已完成任务都报给客户端，但客户端这份列表的
+		//     唯一用途就是判断书任务做没做，多报反而可能让它多刷任务行。
+		//   所以行为固定成「恒报 100 已完成」，跟 v52 验证通过的完全一致。
+		//
+		//   ★ 注意：这份回包是「宣称」，不等于真的做过。真正的进度在
+		//   tbluserquest，由 CompleteQuestOf 写、CompletedQuestsOf 读；
+		//   371/380 的「首次弹窗」闸门用的就是 DB 里那条记录。
+		// ==================================================================
 		private static byte[] QuestInfoBody(Session session)
 		{
-			string mode = FriendOpt("questinfo", "100").Trim().ToLowerInvariant();
-			List<int> quests = new List<int>();
-			if (mode.Length == 0 || mode == "off" || mode == "0" || mode == "none")
-			{
-				TlLog.Info("quest info -> off (bare U32 0, book icon stays grey)");
-				return TlWriter.Bare(8).U32(0).Payload();
-			}
-			if (mode == "all")
-			{
-				quests = CompletedQuestsOf(session.AccountId ?? 0);
-			}
-			else
-			{
-				int forced;
-				if (!int.TryParse(mode, out forced) || forced <= 0)
-				{
-					forced = 100;
-				}
-				quests.Add(forced);
-			}
-			TlWriter w = TlWriter.Bare(8 + quests.Count * 24);
-			w.U32((uint)quests.Count);
-			foreach (int q in quests)
-			{
-				w.U32((uint)q);   // +0x00 questNum   (identity)
-				w.U32(1);         // +0x04 questType  (1 = 通常, quest 100 is type 1)
-				w.U32(0);         // +0x08
-				w.U32(2);         // +0x0C state      (identity; 2 = completed)
-				w.U32(0);         // +0x10
-				w.U32(0);         // +0x14
-			}
-			TlLog.Info("quest info -> " + quests.Count + " row(s) mode=" + mode
-				+ " [" + string.Join(",", quests.ConvertAll(x => x.ToString()).ToArray()) + "]");
+			TlWriter w = TlWriter.Bare(8 + 24);
+			w.U32(1);
+			w.U32((uint)BookQuestNum); // +0x00 questNum   (identity)
+			w.U32(1);                  // +0x04 questType  (1 = 通常, quest 100 is type 1)
+			w.U32(0);                  // +0x08
+			w.U32(2);                  // +0x0C state      (identity; 2 = completed)
+			w.U32(0);                  // +0x10
+			w.U32(0);                  // +0x14
+			TlLog.Info("quest info -> 1 row(s) fixed [" + BookQuestNum + "]"
+				+ " completed=" + (CompletedQuestsOf(session.AccountId ?? 0).Contains(BookQuestNum) ? "yes" : "no"));
 			return w.Payload();
 		}
 
