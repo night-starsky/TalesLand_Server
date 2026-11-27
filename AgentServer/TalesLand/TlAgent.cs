@@ -6080,13 +6080,25 @@ namespace TalesLand
 			TlWriter body = TlWriter.Bare(80);
 			body.U32(0);
 			WriteFarm(body, unique, name);
+			byte[] payload = body.Payload();
+			// v61 诊断：把真正下发的 0x64 结构打出来（同一份内容只打一次），
+			// 这样客户端窗口显示跟服务端字节能一一对上，不用再猜偏移。
+			string sig = env + ":" + unique + ":" + HexOf(payload, 0, payload.Length);
+			if (sig != _lastFarmInfoSig)
+			{
+				_lastFarmInfoSig = sig;
+				TlLog.Info("farm info payload env=sub" + env + " farm=" + unique
+					+ " len=" + payload.Length + " hex=" + HexOf(payload, 0, payload.Length));
+			}
 			if (env == 18)
 			{
 				body.Bool(silent);
 				return FarmWrap(FarmMyFarmInfoAck, body.Payload());
 			}
-			return FarmWrap((int)TlFarmPacket.FARM_GET_MY_FARM_INFO_OK, body.Payload());
+			return FarmWrap((int)TlFarmPacket.FARM_GET_MY_FARM_INFO_OK, payload);
 		}
+
+		private static string _lastFarmInfoSig;
 
 		// Several farm commands carry a farmUnique field in which the client
 		// writes 0 to mean "my own farm". Feeding that 0 into the Farm struct
@@ -6521,7 +6533,48 @@ namespace TalesLand
 			}
 			else if (u64Mode == "permanent" || u64Mode == "auto")
 			{
-				// +0x48 过期限检查，+0x50 保显示。见上面 FROZEN v55 证据链。
+				// ==========================================================
+				// FROZEN v61（2026-11-28 00:5x）—— 两个 u64 全部填 2099。
+				//
+				// v55 只把【第一个】u64（+0x48）填成 2099，第二个（+0x50）
+				// 留成「生成日」。实机视频证明这样还是弹 FarmTicketBuy.gui：
+				//
+				//   · 农场窗口【マイファーム】里【農場使用期限】是空的，
+				//     【を建設】显示 2026年11月15日（= 生成日 = 我们填在
+				//     第二个 u64 的那个值）。
+				//   · 点【マイファームに入る】之后服务端【没有收到 op 0】
+				//     （日志 00:48:41..00:49:14 之间只有 channel list 轮询），
+				//     说明 MyFarmJoin 在发 op 0 之前就退出了。
+				//   · 0x804B10（唯一会开 FarmTicketBuy.gui 的函数）只有两个
+				//     调用者，都在 MyFarmJoin 里，且都要求
+				//     atoi(GetUserSystemInfo("CheckFarmPeirod","1")) != 0：
+				//         0x8059CE  je 0x805A55   ; ==0 -> 直接正常进
+				//         0x805B02  jne 0x805BAB  ; !=1 -> 跳过无农场分支
+				//     既然 gui 弹了，ebx 必然不是 0。
+				//   · 于是唯一剩下的入口就是过期分支 0x805A02：
+				//         0x8059E4 mov ecx,[esi+0xA920]   ; +0x48 低 32
+				//         0x8059EA mov eax,[esi+0xA924]   ; +0x48 高 32
+				//         0x8059F4 sub ecx,ebp / sbb eax,ebx
+				//         0x8059FC jl  0x805A02           ; 差 < 0 -> 过期
+				//     而我们填在 +0x48 的是 2099，不该小于 now。
+				//   => 结论：客户端把「租期」读的是【第二个】u64（+0x50），
+				//      也就是我们一直填成「生成日 2026-11-15」的那个槽。
+				//      2026-11-15 < 今天 -> 过期 -> gui。这也同时解释了
+				//      v49 / v55 为什么都无效：它们都只动了一个槽。
+				//
+				// 所以 permanent 档现在两个槽都填 2099：
+				//   · 无论客户端比较 +0x48 还是 +0x50，都远在未来；
+				//   · 窗口【を建設】会显示 2099-12-31（纯显示，可接受）。
+				// 想回到「一个 2099 + 一个生成日」的旧行为：
+				//   friendopt.ini  farmu64=split
+				// ==========================================================
+				periodA = FarmDeadlineUnixMs();
+				periodB = periodA;
+			}
+			else if (u64Mode == "split")
+			{
+				// v61 保留档：+0x48=2099，+0x50=生成日（v55 的行为）。
+				// 只在需要确认「窗口日期显示」时用，进农场会弹 gui。
 				periodA = FarmDeadlineUnixMs();
 				periodB = FarmCreatedOf(unique);
 			}
