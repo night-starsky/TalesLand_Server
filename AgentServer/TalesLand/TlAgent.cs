@@ -37,6 +37,20 @@ namespace TalesLand
 		//         64 位比较，所以 +0x48 可以填过去；WriteFarm 用
 		//         farmu64=created，两个 u64 都填 FarmCreatedOf()。
 		//         生成日期优先取 userinfo.fdInsertTime（账号创建日）。
+		//
+		//      ★ v55 推翻上面这条守卫（2026-11-27 23:5x）：
+		//        「CheckFarmPeirod=0 就跳过」在实机上是假前提。
+		//        点「Myファームに入る」会弹 gui\farm\FarmTicketBuy.gui，
+		//        而该 gui 全 exe 唯一引用点 0x804B49 在 0x804B10 内，
+		//        0x804B10 的调用者只有 MyFarmJoin 的过期分支（0x805A08）
+		//        和无农场分支（0x805B47）；过期分支又被
+		//        `0x8059CE test ebx,ebx / je 0x805A55` 挡住，
+		//        ebx = atoi(GetUserSystemInfo("CheckFarmPeirod","1"))。
+		//        能弹窗 == 客户端读到的 CheckFarmPeirod != 0，
+		//        即服务端下发的 0 客户端没吃到。
+		//        -> 新守卫：farmu64 默认 permanent，
+		//           +0x48 = 2099 unix ms（过闸门），
+		//           +0x50 = 生成日期（窗口显示）。详见 WriteFarm 处注释。
 		//   3) 道具显示「使用期限已満了」/ 日期 1970年01月01日 09時00分
 		//      -> 根因：DB 里 110 行真的过期了（旧默认 30 天租期），旧代码
 		//         把负剩余钳到 1000ms，客户端立刻画过期；且 cardtime=zero
@@ -45,7 +59,8 @@ namespace TalesLand
 		//         expire<=0 和已过期都给永久、cardtime 默认 safe。
 		//
 		// 回退开关（只改 friendopt.ini，不用重编）：
-		//   进不去农场   -> farmu64=now
+		//   进不去农场   -> farmu64=permanent（v55 默认，+0x48=2099）
+		//   要退回旧行为 -> farmu64=created（+0x48=生成日，会弹农场券窗）
 		//   弹窗又出现   -> farmperiod=1
 		//   真要回收过期 -> itemlease=strict
 		// ★ 不要再给 ServerSettings 去掉那个 U32 TYPE，那会让整包设置失效，
@@ -194,7 +209,8 @@ namespace TalesLand
 		//                                     （full 会让客户端闪退：ulong.MaxValue
 		//                                      被格式化成公元 6 万年）
 		//   itemlease    = "keep"     L6277  已过期道具当永久，不盖「使用期限已満了」
-		//   farmu64      = "created"  L5667  农场结构体两个 u64 都填生成日期
+		//   farmu64      = "permanent" L6170 +0x48=2099 unix ms（过期限闸门）
+		//                              +0x50=生成日期（窗口显示）   (DEFAULT, v55)
 		//   farmperiod   = "0"        L6468  下发 CheckFarmPeirod=0
 		//                                     （=1 会每次进农场弹「农场制作成功」）
 		//   farmlistmode = "-1"       L5818  op16 header 自动选模式（必须 mode 1）
@@ -6117,13 +6133,51 @@ namespace TalesLand
 			// which is what the retail farm list prints under 【マイファーム】.
 			// If a build ever re-enables the check, set farmu64=now in
 			// friendopt.ini to put the deadline back (no rebuild needed).
-			// FROZEN v37 -- 默认必须是 created：CheckFarmPeirod=0 时客户端
-			// 0x8059CE 直接跳过期限比较，两个 u64 就是纯展示字段，
-			// 填生成日期才能让【我的农场】显示农场生成日。
-			string u64Mode = FriendOpt("farmu64", "created").Trim().ToLowerInvariant();
+			//
+			// ==============================================================
+			// FROZEN v55 -- 推翻 v37 的「默认必须是 created」。
+			//
+			// v37 的前提是「CheckFarmPeirod=0 时客户端会跳过期限比较」，
+			// 这个前提在实机上是【假】的：一点「Myファームに入る」就弹
+			// gui\farm\FarmTicketBuy.gui（买农场券窗）。
+			//
+			// 铁证链（客户端 trgame.exe，VA = 0x400000 + 文件偏移）：
+			//   · 字符串 gui\farm\FarmTicketBuy.gui 在 .rdata 文件偏移
+			//     0x7472E4，全 exe 只有【一个】引用：0x804B49（push imm32）。
+			//   · 该 push 落在函数 0x804B10 里，而 0x804B10 的调用者只有两个，
+			//     都在 MyFarmJoin（0x805720）内部：
+			//         0x805A08  ← 过期分支
+			//         0x805B47  ← 无农场分支
+			//   · 过期分支的入口是 0x805A02，只有两条路能跳进来：
+			//         0x8059E2  jne 0x805A02   ; 农场名称为空
+			//         0x8059FC  jl  0x805A02   ; farm+0x48 - now < 0
+			//     而这两条路都被 0x8059CE 的 `test ebx,ebx / je 0x805A55`
+			//     挡住，ebx = atoi(GetUserSystemInfo("CheckFarmPeirod","1"))。
+			//   · 所以：能弹出 FarmTicketBuy.gui，就等价于
+			//     「客户端读到的 CheckFarmPeirod != 0」。服务端下发了 0
+			//     （日志 periodSent=0），客户端没吃到 —— 这条下发通路
+			//     不可靠，不能当作守卫来依赖。
+			//
+			// 结论：+0x48 必须是【未来】时间戳，与 CheckFarmPeirod 无关。
+			//   +0x48 = FarmDeadlineUnixMs()   farmdays=0 -> 4102358400000
+			//                                  (2099-12-31 00:00 UTC, unix ms)
+			//   +0x50 = FarmCreatedOf(unique)  窗口显示用的「生成日」
+			// 两者都是 unix 毫秒，单位一致（start/end 那两个 FILETIME 模式
+			// 才会被格式化成荒谬年份，别用）。
+			//
+			// created 模式保留，只是不再是默认；ini 里写 farmu64=created
+			// 可以退回 v37..v54 的行为。
+			// ==============================================================
+			string u64Mode = FriendOpt("farmu64", "permanent").Trim().ToLowerInvariant();
 			ulong periodA;
 			ulong periodB;
-			if (u64Mode == "start")
+			if (u64Mode == "permanent" || u64Mode == "auto")
+			{
+				// +0x48 过期限检查，+0x50 保显示。见上面 FROZEN v55 证据链。
+				periodA = FarmDeadlineUnixMs();
+				periodB = FarmCreatedOf(unique);
+			}
+			else if (u64Mode == "start")
 			{
 				periodA = FarmPeriodStart;
 				periodB = FarmPeriodEnd;
@@ -6983,7 +7037,9 @@ namespace TalesLand
 				w.String(row.Key).String(row.Value ?? "");
 			}
 			TlLog.Info("server settings " + rows.Count + " rows, farmperiod=" + period
-				+ " periodSent=" + (inject ? period : "db"));
+				+ " periodSent=" + (inject ? period : "db")
+				+ " keys=[" + string.Join(",", rows.ConvertAll(
+					delegate(KeyValuePair<string, string> kv) { return kv.Key + "=" + kv.Value; }).ToArray()) + "]");
 			return w.Payload();
 		}
 
