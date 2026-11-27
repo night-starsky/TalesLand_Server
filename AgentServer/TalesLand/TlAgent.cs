@@ -34,9 +34,31 @@ namespace TalesLand
 		//   2) 【我的农场】显示的不是农场生成日期
 		//      -> 根因：+0x48 被当成租期闸门填了未来值。
 		//      -> 守卫：CheckFarmPeirod=0 时 0x8059CE 直接跳过 0x8059E4 那段
-		//         64 位比较，所以 +0x48 可以填过去；WriteFarm 用
-		//         farmu64=created，两个 u64 都填 FarmCreatedOf()。
-		//         生成日期优先取 userinfo.fdInsertTime（账号创建日）。
+		//         64 位比较，所以 +0x48 可以填过去；旧做法是两个 u64 都填
+		//         FarmCreatedOf()（生成日期优先取 userinfo.fdInsertTime）。
+		//         ★ 这条已在下面被 v55 推翻，别照它改。
+		//
+		//      ★ v55 推翻上面这条守卫（2026-11-27 23:5x）：
+		//        「CheckFarmPeirod=0 就跳过」在实机上是假前提。
+		//        点「Myファームに入る」会弹 gui\farm\FarmTicketBuy.gui，
+		//        而该 gui 全 exe 唯一引用点 0x804B49 在 0x804B10 内，
+		//        0x804B10 的调用者只有 MyFarmJoin 的过期分支（0x805A08）
+		//        和无农场分支（0x805B47）；过期分支又被
+		//        `0x8059CE test ebx,ebx / je 0x805A55` 挡住，
+		//        ebx = atoi(GetUserSystemInfo("CheckFarmPeirod","1"))。
+		//        能弹窗 == 客户端读到的 CheckFarmPeirod != 0，
+		//        即服务端下发的 0 客户端没吃到。
+		//        -> 新守卫：WriteFarm 的两个 u64 都填期限（2099 unix ms），
+		//           见 WriteFarm 处注释。
+		//
+		//      ★ v60 补充（2026-11-28 00:4x）—— 和上面两条都无关的一处真缺陷：
+		//        tbluserfarm 里 userNum 1/2（v59 之前建的号）根本没有行，
+		//        因为 v59 只在 CREATE_CHARACTER_REQ 里插。行不存在时
+		//        FarmNameOf 只能回退昵称、MaxUsers 回 20、created 回今天。
+		//        -> 守卫：LoadFarmStateFromDb 先 Database.BackfillFarms()
+		//           按 userinfo 全表对齐（幂等），再读表。
+		//           同时 FarmRowOf 必须填 OwnerNum=id，否则每次 SaveFarmState
+		//           都会把 fdOwnerNum 覆盖回 0。
 		//   3) 道具显示「使用期限已満了」/ 日期 1970年01月01日 09時00分
 		//      -> 根因：DB 里 110 行真的过期了（旧默认 30 天租期），旧代码
 		//         把负剩余钳到 1000ms，客户端立刻画过期；且 cardtime=zero
@@ -45,7 +67,6 @@ namespace TalesLand
 		//         expire<=0 和已过期都给永久、cardtime 默认 safe。
 		//
 		// 回退开关（只改 friendopt.ini，不用重编）：
-		//   进不去农场   -> farmu64=now
 		//   弹窗又出现   -> farmperiod=1
 		//   真要回收过期 -> itemlease=strict
 		// ★ 不要再给 ServerSettings 去掉那个 U32 TYPE，那会让整包设置失效，
@@ -119,7 +140,6 @@ namespace TalesLand
 		//   列表又空了   -> farmlistmode=1（强制 mode 1）
 		//   行被丢弃     -> farmtalktype=1（必须 >= 1）
 		//   地图图错     -> farmmaptype=0
-		//   仓库不显示   -> farmwarehouse=1
 		//   进房人数不对 -> farmroommax=auto（只影响进房容量，不影响顶栏上限）
 		//
 		// ★ 不要给 op12 加回 tab 回显：那个 u32 恒 0，回显就等于永远 mode 0。
@@ -194,7 +214,9 @@ namespace TalesLand
 		//                                     （full 会让客户端闪退：ulong.MaxValue
 		//                                      被格式化成公元 6 万年）
 		//   itemlease    = "keep"     L6277  已过期道具当永久，不盖「使用期限已満了」
-		//   farmu64      = "created"  L5667  农场结构体两个 u64 都填生成日期
+		//   farmu64      = 已固化  WriteFarm 两个 u64 都填期限（2099 unix ms）
+		//                              +0x50 不再是生成日期 —— 实机证明分开填
+		//                              会被判过期，见 WriteFarm 处注释
 		//   farmperiod   = "0"        L6468  下发 CheckFarmPeirod=0
 		//                                     （=1 会每次进农场弹「农场制作成功」）
 		//   farmlistmode = "-1"       L5818  op16 header 自动选模式（必须 mode 1）
@@ -231,14 +253,14 @@ namespace TalesLand
 		// package of this client build (tr1/tr2/tr3/material/scripts all
 		// enumerated). That is the "Cannot open file!" crash on the park clown
 		// and on the farm-list "enter farm" button.
-		private const int FarmMyFarmInfoAck = 18;
+		// The farm struct is pushed as sub 24 (FARM_GET_MY_FARM_INFO_OK), never
+		// as sub 18: sub 18 only carries the "your farm changed" flag (+0x5F8)
+		// and does NOT refresh the client's myFarm copy, so the farm window
+		// keeps a zero farmUnique and its join button loads FarmTicketBuy.gui.
 
-		// Farm rental period. The client stores two FILETIMEs in the farm struct
-		// (+0x48 start, +0x50 end) and formats the second one as
-		// "%d%s %d%s %d%s" with ITEM_TIME_YEAR/MONTH/DAY at 0x8042E1. Sending 0
-		// makes the farm look like an expired rental.
-		private static readonly ulong FarmPeriodStart =
-			(ulong)new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
+		// Farm rental period. The client stores two timestamps in the farm
+		// struct (+0x48 and +0x50) and formats the second one as
+		// "%d%s %d%s %d%s" with ITEM_TIME_YEAR/MONTH/DAY at 0x8042E1.
 		// Never-expiring rental. The client formats +0x50 with ITEM_TIME_YEAR /
 		// MONTH / DAY (0x804302) and hides the "renew" branch while it is in the
 		// future, so a far date is what makes every player look like they hold a
@@ -483,6 +505,11 @@ namespace TalesLand
 			// v53 -- 启动时就建表 + 做一次性 ini 迁移，别等第一个玩家登录才做。
 			// 放在这里的好处：出问题启动日志里立刻能看到，而不是等玩家报「书不亮」。
 			EnsureQuestState();
+			// v58 -- 农场同样启动即建表 + 迁移，日志里直接能看到
+			// 「farm state: db rows=N」还是「migrated to tbluserfarm: N farm(s)」。
+			EnsureFarmState();
+			// v59 -- 农场佈置物件表（tbluserfarmitem）同理，启动即建表 + 迁移。
+			EnsureFarmItems();
 			IPAddress ip = IPAddress.Parse(host);
 			AdvertisedHost = host;
 			TlCommunityHost.Start();
@@ -1913,8 +1940,9 @@ namespace TalesLand
 				if (created == null)
 				{
 					Send(stream, link, new TlWriter((int)TlAgentPacket.CREATE_NEW_CHARACTER_FAILED).U16(1).Payload());
-					return;
-				}
+					return;				}
+				// v59 -- 创建角色即落一条农场记录（farmUnique == fdUserNum）。
+				EnsureFarmRowFor(created.Id, nickname);
 				session.CharacterSetNum = setNum;
 				Send(stream, link, new TlWriter((int)TlAgentPacket.CREATE_CHARACTER_OK).Bytes(Appearance(created)).U32(setNum).String(nickname).Payload());
 				return;
@@ -2240,6 +2268,26 @@ namespace TalesLand
 					w.U32(0).U32(0).U32(n).U32(0).U32(0).U32(0);
 				}
 				Send(stream, link, w.Payload());
+				// ==========================================================
+				// v63 -- 在这里补推 myFarm。
+				//
+				// 农场窗口【只在自己的构造函数里】把 myFarm 拷进窗口副本：
+				//   0x80507C  call 0x94fcd0
+				//   0x805081  add  eax,0xA8D8        ; &myFarm
+				//   0x805086  lea  edi,[esi+0x40]    ; 窗口副本
+				//   0x80508C  call 0x59A510          ; 副本 = myFarm
+				//   0x805091  cmp  [edi],ebx
+				//   0x805093  jg   0x8051E5          ; 副本有 farmUnique -> 正常
+				//            否则整窗进「无农场」状态：MSG_NO_KEEP_FARM、
+				//            【マイファーム】【無料体験】、使用期限空白，
+				//            按鈕直通 0x805AFF -> 0x805B47 -> FarmTicketBuy.gui
+				//
+				// 副本只在构造那一刻拷一次。而窗口是点 NPC 的瞬间构造的，
+				// 客户端那时才发 op15/op12 —— 我们等回包再推 sub24 已经晚了。
+				// 频道列表请求在大厅里每 5 秒来一次，在这里推就等于
+				// 「窗口构造时 myFarm 必然是满的」。
+				// ==========================================================
+				PushMyFarm(stream, link, session, db);
 				TlLog.Info("channel list kind " + gameKind + " -> 1,2,3");
 				return;
 			}
@@ -2774,6 +2822,9 @@ namespace TalesLand
 					SendRoomNotes(TakeSeat(userNum));
 				}
 				CloseChatFarmOnLeave(wasRoom, userNum);
+				// v63 -- 出农场/出房间后立刻补推 myFarm：客户端回大厅后
+				// 可能马上开农场窗口，而窗口只在构造时拷一次 myFarm。
+				PushMyFarm(stream, link, session, db);
 				TlLog.Info("leave room flag " + flag + " index " + index + " room " + wasRoom);
 				return;
 			}
@@ -3224,14 +3275,32 @@ namespace TalesLand
 					TlLog.Info("farm place " + placeIds.Count + " item(s) ignored (farmplace=0)");
 					return;
 				}
-				// The request carries the full list the client now holds, so this
-				// replaces what we stored. That keeps a restart consistent and
-				// never double-counts a re-sent request.
-				SetFarmItemsOf(farmId, placeIds);
-				Send(stream, link, FarmWrap(30, FarmItemListBody(placeIds)));
-				TlLog.Info("farm place -> op30 rows=" + placeIds.Count
-					+ " ids=" + string.Join(",", placeIds.ConvertAll(v => v.ToString()).ToArray())
-					+ " (saved to farmitems.ini)");
+				// v65 -- 追加，不是替换。
+				//
+				// 原注释说「请求带的是客户端现在持有的完整列表，所以直接替换」。
+				// 实测日志否掉了这条：
+				//   01:14:16 op=29 rem=8  01-00-00-00 73-06-00-00   -> 只带 1651
+				//   01:29:07 op=29 rem=8  01-00-00-00 72-06-00-00   -> 只带 1650
+				// 两次都是 count=1 且只含【刚买的那一件】，前一件不在包里。
+				// 替换的话买第二件就把第一件抹了 —— 这就是「买东西不储存」。
+				//
+				// 改成「并集追加」对两种语义都安全：
+				//   · 客户端只发新增 -> 正确累积
+				//   · 客户端发全量   -> Contains 去重，不会翻倍
+				List<int> merged = FarmItemsOf(farmId);
+				for (int i = 0; i < placeIds.Count; i++)
+				{
+					int id = placeIds[i];
+					if (id > 0 && !merged.Contains(id))
+					{
+						merged.Add(id);
+					}
+				}
+				SetFarmItemsOf(farmId, merged);
+				Send(stream, link, FarmWrap(30, FarmItemListBody(merged)));
+				TlLog.Info("farm place -> op30 rows=" + merged.Count
+					+ " ids=" + string.Join(",", merged.ConvertAll(v => v.ToString()).ToArray())
+					+ " (added " + placeIds.Count + ")");
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_REQ)
@@ -3250,6 +3319,74 @@ namespace TalesLand
 				Send(stream, link, FarmWrap((int)TlFarmPacket.GET_FARM_ITEM_MSG_OK, TlWriter.Bare(8).U32(0).Payload()));
 				return;
 			}
+			if (farmOp == (int)TlFarmPacket.FARM_GET_MY_FARM_INFO_REQ)
+			{
+				// ==========================================================
+				// v56 -- 「进入我的农场」/ TalesBook 点选进入 一直报「过期」的
+				//        真正原因：客户端会主动发 op 23 要自己的农场结构，
+				//        我们从来没回过，只能靠 sub 18 那个信封硬塞。
+				//
+				// 客户端 334 子命令分派（实测，不是猜）：
+				//   0x94FDAC  add eax,-3           ; sub - 3
+				//   0x94FDAF  cmp eax,0x77         ; 0..119
+				//   0x94FDB8  movzx edx,byte [eax+0x953054]   ; 字节翻译表
+				//   0x94FDBF  jmp [edx*4 + 0x952F40]          ; 32 位跳转表
+				// 字节表 0x953054[sub-3]：sub 16 -> idx 5，sub 18 -> idx 6，
+				//                          sub 24 -> idx 9。
+				//
+				//   idx 9  = 0x95109E  sub 24 FARM_GET_MY_FARM_INFO_OK  ★正确
+				//     U32 result   (0=成功；非 0 会再读一个 U32 走 +0x670 失败分支)
+				//     Farm struct  -> 0x919970 **直接写进 myFarm(singleton+0xA8D8)**
+				//     call vtable+0x66C（刷新我的农场）
+				//     没有尾部 flag 字节
+				//
+				//   idx 6  = 0x950A71  sub 18 FARM_CREATE_FARM_FAILED（现在用的）
+				//     U32 result
+				//     Farm struct  -> 先解析到临时对象，再用 0x59A510 拷贝进 myFarm
+				//     U8 flag      -> flag==0 触发 vtable+0x5F8
+				//                      = 「ファームを作成するのに成功しました。」
+				//
+				// 两者最终都写 myFarm，但 sub 24 是协议上正确的那条，而且是
+				// 客户端主动要的。op 23 以前直接掉进默认分支被丢弃，所以
+				// myFarm 什么时候有值全看我们那两条不请自来的 sub 18 ——
+				// 窗口创建时（0x80508C 把 myFarm 拷到窗口自己的 +0x40）
+				// 一旦 myFarm 还是空的，farmUnique==0：
+				//   0x805091  cmp [edi],ebx / jg 0x8051E5   ; 有农场才走正常分支
+				//   -> 0x805AFF cmp ebx,1 / jne 0x805BAB   ; CheckFarmPeirod
+				//   -> 0x805B47 call 0x804B10              ; 打开 FarmTicketBuy.gui
+				// 这条分支**完全不看期限**，所以 v49/v55 改 +0x48 一点用都没有
+				// —— 与用户实测「V49 无效」完全一致。
+				// ==========================================================
+				int myFarmId = ResolveFarmId(0, session);
+				Send(stream, link, FarmInfo(myFarmId, FarmNameOf(myFarmId, name), true));
+				TlLog.Info("farm my-info ack op23 -> sub24 farm=" + myFarmId);
+				return;
+			}
+			if (farmOp == 21)
+			{
+				// v57 -- FARM_GET_FARM_INFO_REQ（别人的农场，TalesBook / 资料卡
+				// 点选进入农场时发的）。以前完全没处理，客户端拿不到对方农场
+				// 结构就沿用自己那份空的 -> 同样走到买券窗。
+				//
+				// 回包 sub 22 = FARM_GET_FARM_INFO_OK，解析点 0x950FF6 (idx 8)：
+				//   U32 A        (原样回显请求里的 farmUnique)
+				//   U32 result   (0=成功)
+				//   Farm struct  -> 0x919970 解析到临时对象
+				//   call vtable+0x664(A, &temp)   交给农场管理器（不动 myFarm）
+				uint asked = reader.Remaining >= 4 ? reader.U32() : (uint)farmId;
+				int want = (int)asked;
+				if (want <= 0)
+				{
+					want = farmId;
+				}
+				string wantName = FarmNameOf(want, null);
+				TlWriter b = TlWriter.Bare(80);
+				b.U32(asked).U32(0);
+				WriteFarm(b, want, wantName);
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_INFO_OK, b.Payload()));
+				TlLog.Info("farm info ack op21 -> sub22 farm=" + want);
+				return;
+			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_REQ)
 			{
 				// v38: this is the farm WAREHOUSE list, and we used to answer it
@@ -3262,17 +3399,57 @@ namespace TalesLand
 				// (0x9511A6) hands its records to +0x684 -- two different lists.
 				// So the warehouse is op 27, not op 30.
 				//
-				// friendopt.ini: farmwarehouse=1 (default) send op 27 with the
-				// items this farm has; 0 = old empty behaviour.
+				// ============================================================
+				// ★★★ v68 -- 倉庫全空的**真正根因**，客户端字节码级证据 ★★★
+				//
+				// 三个槽的真实身份（虚表 .rdata 0xB1D6E0 逐项确认）：
+				//   +0x674 = 0x59F3A0  onRecvFarmGetFarmItemListBegin   ← op26
+				//   +0x678 = 0x59F3C0  onRecvFarmGetFarmItemListOK      ← op27
+				//   +0x67C = 0x59F3F0  onRecvFarmGetFarmItemListAll     ← op28(A==0)
+				//   +0x680 = 0x59F430  onRecvFarmGetFarmItemListFailed  ← op28(A!=0)
+				//   +0x684 = 0x59F440  行合并 + 0x7FD5A0 刷新           ← op30
+				// 之前把 +0x674 当成「空壳 BEGIN」，其实它是真正的 BEGIN。
+				//
+				// op26 -> 0x59F3A0 -> 0x760890 = clear()：
+				//     [map+8] = 0     ; size 归零
+				//     [map+0xC] = 0   ; ★ ready 归零
+				// op27 -> 0x59F3C0 -> 0x763C80(0xC78734) + 0x762AA0：
+				//     std::map<u64, 48B> 合并，键 = 行 +0x00/+0x04，size 变 N。
+				// op28 -> 0x95124D 只读两个 u32：
+				//     read U32 A
+				//     if (A == 0) { read U32 B; call [vtable+0x67C](&B); }
+				//     else        { read U32;   call [vtable+0x680](&u32); }
+				// 而 0x59F3F0 -> 0x75F1C0 的全部内容就是：
+				//     mov edx,[esp+4]      ; &B
+				//     mov eax,[ecx+8]      ; map->size
+				//     cmp eax,[edx]        ; size == B ?
+				//     jne  ret
+				//     mov byte [ecx+0xC],1 ; ★ 只有相等才置 ready
+				//
+				// 而**所有**取行函数一进门就检查这个 ready 字节：
+				//   0x760720(map, u64 id) -> 返回行 +0x08 (ItemDescNum)，找不到 0
+				//   0x760810(map, u64 id) -> 返回行 +0x18 (i64 到期)，找不到 0
+				//     mov al,[esi+0xC] / test al,al / jne ok / xor eax,eax / ret
+				//
+				// 结论：op28 的第二个 u32 必须**等于客户端 map 里已累计的行数**。
+				// 我们一直发 U32(0).U32(0)，B=0，而 map 里已经有 N 行，
+				// N != 0 -> ready 永远是 0 -> 倉庫列表一格不画、农场地表一件不显示。
+				// 这同时解释了为什么 op27 和 op30 两条完全不同的路都「全空」：
+				// 它们读的是同一个 ready 闸门。
+				// ============================================================
 				int whFarm = ResolveFarmId(0, session);
 				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_BEGIN, new byte[0]));
-				if (FriendOpt("farmwarehouse", "1") != "0")
-				{
-					List<int> owned = FarmItemsOf(whFarm);
-					Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_OK, FarmItemListBody(owned)));
-					TlLog.Info("farm warehouse farm=" + whFarm + " rows=" + owned.Count);
-				}
-				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_ALL, TlWriter.Bare(12).U32(0).U32(0).Payload()));
+				List<int> owned = FarmItemsOf(whFarm);
+				int sentRows;
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_OK, FarmItemListBody(owned, out sentRows)));
+				// ★ 整个农场协议里唯一必须精确的一个数字。
+				//   客户端 0x59F3F0 -> 0x75F1C0 的全部逻辑就是
+				//       if (map->size == 这个 u32)  map->ready = 1;
+				//   而 0x760720 / 0x760810 在 ready == 0 时一律返回 0，
+				//   于是倉庫一格不画、农场地表一件不显示。发 0 就是那个 bug。
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_ALL,
+					TlWriter.Bare(12).U32(0).U32(sentRows).Payload()));
+				TlLog.Info("farm warehouse farm=" + whFarm + " rows=" + owned.Count + " sent=" + sentRows);
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_ITEM_ATTR_LIST_REQ)
@@ -5246,11 +5423,10 @@ namespace TalesLand
 				try
 				{
 					string path = FarmItemsPath;
-					if (!File.Exists(path))
-					{
-						return;
-					}
-					foreach (string raw in File.ReadAllLines(path))
+					// v59: 文件不存在也不能 return —— 关掉 ini 之后还要从
+					// tbluserfarmitem 里把佈置物件读回来。
+					string[] iniLines = File.Exists(path) ? File.ReadAllLines(path) : new string[0];
+					foreach (string raw in iniLines)
 					{
 						string line = raw.Trim();
 						if (line.Length == 0 || line[0] == '#')
@@ -5284,10 +5460,61 @@ namespace TalesLand
 					TlLog.Warn("farm items load failed: " + ex.Message);
 				}
 			}
+			// v59 -- ini 读完再去数据库对齐（DB 优先，空库时把 ini 迁移上去）。
+			LoadFarmItemsFromDb();
+		}
+
+		private static void LoadFarmItemsFromDb()
+		{
+			if (Database == null)
+			{
+				return;
+			}
+			try
+			{
+				Database.EnsureFarmItemSchema();
+				long rows = Database.FarmItemRowCount();
+				if (rows > 0)
+				{
+					Dictionary<int, List<int>> db = Database.LoadFarmItems();
+					lock (FarmItemsLock)
+					{
+						FarmItems.Clear();
+						foreach (KeyValuePair<int, List<int>> kv in db)
+						{
+							FarmItems[kv.Key] = kv.Value;
+						}
+					}
+					TlLog.Info("farm items: db rows=" + rows + " (authoritative, ini ignored)");
+					return;
+				}
+				List<KeyValuePair<int, List<int>>> snap = new List<KeyValuePair<int, List<int>>>();
+				lock (FarmItemsLock)
+				{
+					foreach (KeyValuePair<int, List<int>> row in FarmItems)
+					{
+						snap.Add(new KeyValuePair<int, List<int>>(row.Key, new List<int>(row.Value)));
+					}
+				}
+				foreach (KeyValuePair<int, List<int>> row in snap)
+				{
+					Database.ReplaceFarmItems(row.Key, row.Value);
+				}
+				if (snap.Count > 0)
+				{
+					TlLog.Info("farmitems.ini migrated to tbluserfarmitem: " + snap.Count + " farm(s)");
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm items db failed: " + ex.Message);
+			}
 		}
 
 		private static void SaveFarmItems()
 		{
+			// v59 -- 除了写 ini，还要同步进 tbluserfarmitem。
+			List<KeyValuePair<int, List<int>>> snap = new List<KeyValuePair<int, List<int>>>();
 			try
 			{
 				lock (FarmItemsLock)
@@ -5296,6 +5523,9 @@ namespace TalesLand
 					lines.Add("# TalesLand farm items, id=itemDesc,itemDesc,...");
 					foreach (KeyValuePair<int, List<int>> row in FarmItems)
 					{
+						// 先记进快照（空列表也要记，这样数据库里会被清空）
+						snap.Add(new KeyValuePair<int, List<int>>(
+							row.Key, row.Value == null ? new List<int>() : new List<int>(row.Value)));
 						if (row.Value == null || row.Value.Count == 0)
 						{
 							continue;
@@ -5308,6 +5538,20 @@ namespace TalesLand
 			catch (Exception ex)
 			{
 				TlLog.Warn("farm items save failed: " + ex.Message);
+			}
+			if (Database != null && snap.Count > 0)
+			{
+				try
+				{
+					foreach (KeyValuePair<int, List<int>> row in snap)
+					{
+						Database.ReplaceFarmItems(row.Key, row.Value);
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("farm items db save failed: " + ex.Message);
+				}
 			}
 		}
 
@@ -5333,7 +5577,20 @@ namespace TalesLand
 				List<int> v;
 				if (FarmItems.TryGetValue(farmId, out v) && v != null)
 				{
-					return new List<int>(v);
+					// v63 -- 只回正数。实测日志里出现过一整行全 0 的 48 字节记录
+					// （farm item list row ... hex=02-00-00-00 <1616> <00 x48>），
+					// 那是历史数据里混进了一个 0 号 itemDescNum。客户端拿到
+					// itemDesc=0 的行会去查表，查不到就把整份列表丢掉 ——
+					// 表现就是「倉庫格子全空、但服务端说 rows=2」。
+					List<int> clean = new List<int>(v.Count);
+					for (int i = 0; i < v.Count; i++)
+					{
+						if (v[i] > 0)
+						{
+							clean.Add(v[i]);
+						}
+					}
+					return clean;
 				}
 			}
 			return new List<int>();
@@ -5354,20 +5611,68 @@ namespace TalesLand
 		/// </summary>
 		private static byte[] FarmItemListBody(List<int> ids)
 		{
+			int rows;
+			return FarmItemListBody(ids, out rows);
+		}
+
+		/// <summary>
+		/// op 27 / op 30 body: u32 count + count * 48-byte record.
+		///
+		/// 48-byte layout, confirmed against the client's own row constructor
+		/// (0x75F190) and its map merge (0x762AA0, `rep movsd ecx=0xC`):
+		///   +0x00 i64 FarmItemID       std::map key; 0x762AA0 compares this u64
+		///   +0x08 i32 ItemDescNum      what 0x760720 returns for an id
+		///   +0x0C i32 -1               cell position, "not placed" sentinel
+		///   +0x10 i32 -1               cell size,     "not placed" sentinel
+		///   +0x14 i32 559370416        see below
+		///   +0x18 i64 ExpireDateTime   what 0x760810 returns; the warehouse
+		///                              list sorts on it (0x7FCCA0 comparator)
+		///   +0x20..+0x2C  four zero dwords
+		///
+		/// The +0x14 dword is what the original server wrote here. The client
+		/// does **not** validate it -- 0x762AA0 copies all 48 bytes verbatim
+		/// into the map -- but it is kept so these records stay byte-identical
+		/// to the build that was verified working.
+		///
+		/// `rows` reports how many records actually went out after the zero
+		/// filter. op 28 must declare exactly this number; see the op 25
+		/// handler for why.
+		/// </summary>
+		private static byte[] FarmItemListBody(List<int> ids, out int rows)
+		{
+			const uint rowUnused = 559370416u;
 			int n = ids == null ? 0 : ids.Count;
+			List<int> valid = new List<int>(n);
+			for (int k = 0; k < n; k++)
+			{
+				// A zero desc is a row the client cannot resolve; drop it.
+				if (ids[k] > 0)
+				{
+					valid.Add(ids[k]);
+				}
+			}
+			ids = valid;
+			n = ids.Count;
 			TlWriter w = TlWriter.Bare(4 + n * 48);
 			w.U32(n);
 			for (int i = 0; i < n; i++)
 			{
-				uint id = (uint)ids[i];
-				w.U32(id);                              // +0x00
-				w.U32(0xFFFFFFFFu);                     // +0x04
-				w.U32(id);                              // +0x08  key field
-				w.U32(0);                               // +0x0C  bool
-				w.U32(0xFFFFFFFFu);                     // +0x10
-				w.U32(0).U32(0).U32(0).U32(0).U32(0).U32(0).U32(0);   // +0x14..+0x2C
+				w.U64((ulong)(i + 1));                  // +0x00  i64 FarmItemID
+				w.U32((uint)ids[i]);                    // +0x08  ItemDescNum
+				w.U32(0xFFFFFFFFu);                     // +0x0C  cell pos = -1
+				w.U32(0xFFFFFFFFu);                     // +0x10  cell size = -1
+				w.U32(rowUnused);                       // +0x14
+				w.U64(FarmPermanentUnixMs);             // +0x18  i64 expire
+				w.U32(0).U32(0).U32(0).U32(0);          // +0x20..+0x2C
 			}
-			return w.Payload();
+			byte[] body = w.Payload();
+			rows = n;
+			if (n > 0 && FarmDiag())
+			{
+				TlLog.Info("farm item list rows=" + n + " len=" + body.Length
+					+ " hex=" + HexOf(body, 0, Math.Min(body.Length, 4 + 48)));
+			}
+			return body;
 		}
 
 		private static void EnsureFarmState()
@@ -5386,11 +5691,10 @@ namespace TalesLand
 				try
 				{
 					string path = FarmStatePath;
-					if (!File.Exists(path))
-					{
-						return;
-					}
-					foreach (string line in File.ReadAllLines(path))
+					// v58: 文件不存在也不能 return —— 关掉 ini 之后还要从
+					// tbluserfarm 里把农场读回来。
+					string[] iniLines = File.Exists(path) ? File.ReadAllLines(path) : new string[0];
+					foreach (string line in iniLines)
 					{
 						string s = line.Trim();
 						if (s.Length == 0 || s[0] == '#' || s[0] == ';')
@@ -5428,10 +5732,121 @@ namespace TalesLand
 					TlLog.Info("farm state load failed: " + ex.Message);
 				}
 			}
+			// v58 -- ini 读完再去数据库对齐（DB 优先，空库时把 ini 迁移上去）。
+			LoadFarmStateFromDb();
+		}
+
+		// ==================================================================
+		// v58 -- 农场数据入库。用户原话：「农场这种问题，就是缺数据表」。
+		//
+		// 规则与 v53 的 tbluserquest 完全一致：
+		//   · DB 里有行 -> DB 权威，farmstate.ini 只当历史遗留被忽略
+		//   · DB 是空的 -> 把 farmstate.ini 里的农场一次性迁移进表
+		//   · 之后每次 SaveFarmState 都 upsert 回表
+		// 这样删掉 farmstate.ini 也不会丢农场。
+		// ==================================================================
+		private static void LoadFarmStateFromDb()
+		{
+			if (Database == null)
+			{
+				return;
+			}
+			try
+			{
+				Database.EnsureFarmSchema();
+				// v60 -- 先给 v59 之前就存在的角色补行（老帐号没走过建角色那条路），
+				// 再判断「表里有没有行」。否则 4 行 ini 迁移数据会让代码以为
+				// 「DB 已经有数据」，把 userNum 1/2 这种老号永久漏在外面。
+				try
+				{
+					int added = Database.BackfillFarms();
+					if (added > 0)
+					{
+						TlLog.Info("tbluserfarm backfilled for " + added + " existing account(s)");
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("tbluserfarm backfill failed: " + ex.Message);
+				}
+				long rows = Database.FarmRowCount();
+				if (rows > 0)
+				{
+					Dictionary<int, TlFarmRow> db = Database.LoadFarms();
+					lock (FarmStateLock)
+					{
+						FarmNames.Clear();
+						FarmPublicFlags.Clear();
+						FarmTalkingFlags.Clear();
+						FarmMaxUsers.Clear();
+						FarmCreated.Clear();
+						foreach (KeyValuePair<int, TlFarmRow> kv in db)
+						{
+							TlFarmRow r = kv.Value;
+							FarmNames[r.FarmUnique] = r.Name ?? "";
+							FarmPublicFlags[r.FarmUnique] = r.Public;
+							FarmTalkingFlags[r.FarmUnique] = r.Talking;
+							FarmMaxUsers[r.FarmUnique] = r.MaxUsers;
+							if (r.CreatedUnixMs > 0)
+							{
+								FarmCreated[r.FarmUnique] = (ulong)r.CreatedUnixMs;
+							}
+						}
+					}
+					TlLog.Info("farm state: db rows=" + rows + " (authoritative, ini ignored)");
+					return;
+				}
+				int migrated = 0;
+				List<TlFarmRow> snapshot = new List<TlFarmRow>();
+				lock (FarmStateLock)
+				{
+					foreach (int id in FarmNames.Keys)
+					{
+						snapshot.Add(FarmRowOf(id));
+					}
+				}
+				foreach (TlFarmRow r in snapshot)
+				{
+					Database.UpsertFarm(r);
+					migrated++;
+				}
+				if (migrated > 0)
+				{
+					TlLog.Info("farmstate.ini migrated to tbluserfarm: " + migrated + " farm(s)");
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm state db failed: " + ex.Message);
+			}
+		}
+
+		// Caller must hold FarmStateLock (or accept a torn read).
+		private static TlFarmRow FarmRowOf(int id)
+		{
+			TlFarmRow r = new TlFarmRow();
+			r.FarmUnique = id;
+			// v60 -- 本服约定 farmUnique == fdUserNum，owner 就是它自己。
+			// 不填的话每次 SaveFarmState 都会把 fdOwnerNum 覆盖成 0。
+			r.OwnerNum = id;
+			string nm;
+			FarmNames.TryGetValue(id, out nm);
+			r.Name = nm ?? "";
+			bool pub;
+			r.Public = !FarmPublicFlags.TryGetValue(id, out pub) || pub;
+			bool talk;
+			r.Talking = FarmTalkingFlags.TryGetValue(id, out talk) && talk;
+			int maxUsers;
+			r.MaxUsers = FarmMaxUsers.TryGetValue(id, out maxUsers) ? maxUsers : FarmMaxPlayers;
+			ulong created;
+			r.CreatedUnixMs = FarmCreated.TryGetValue(id, out created) ? (long)created : 0L;
+			return r;
 		}
 
 		private static void SaveFarmState()
 		{
+			// v58 -- 除了写 ini，还要 upsert 进 tbluserfarm。
+			List<TlFarmRow> snap = new List<TlFarmRow>();
 			try
 			{
 				List<string> lines = new List<string>();
@@ -5468,6 +5883,7 @@ namespace TalesLand
 							created = 0;
 						}
 						lines.Add(id + "=" + EscapeFarmText(nm) + "|" + (pub ? "1" : "0") + "|" + (talk ? "1" : "0") + "|" + maxUsers + "|" + created);
+						snap.Add(FarmRowOf(id));
 					}
 				}
 				File.WriteAllLines(FarmStatePath, lines.ToArray());
@@ -5475,6 +5891,20 @@ namespace TalesLand
 			catch (Exception ex)
 			{
 				TlLog.Info("farm state save failed: " + ex.Message);
+			}
+			if (Database != null && snap.Count > 0)
+			{
+				try
+				{
+					foreach (TlFarmRow r in snap)
+					{
+						Database.UpsertFarm(r);
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("farm state db save failed: " + ex.Message);
+				}
 			}
 		}
 
@@ -5522,6 +5952,39 @@ namespace TalesLand
 				FarmNames[unique] = name;
 			}
 			SaveFarmState();
+		}
+
+		// ==================================================================
+		// v59 -- 创建角色时就落一条农场记录。
+		//
+		// 用户转述的结论里有一点是对的：「创建角色时漏了插农场记录」。
+		// 本服的约定是 farmUnique == fdUserNum（见 ResolveFarmId），农场名
+		// 默认等于昵称，期限永久，所以创建角色时把
+		// 这一行写进 tbluserfarm 即可，后面进农场只是读。
+		//
+		// 注意：不要在这里发任何封包。客户端此刻还在角色选择界面，
+		// myFarm 要等登录进大厅后由 op23 / op24 去填。
+		// ==================================================================
+		private static void EnsureFarmRowFor(int userNum, string nickname)
+		{
+			if (userNum <= 0)
+			{
+				return;
+			}
+			EnsureFarmState();
+			bool exists;
+			lock (FarmStateLock)
+			{
+				exists = FarmNames.ContainsKey(userNum);
+			}
+			if (exists)
+			{
+				return;
+			}
+			SetFarmNameOf(userNum, string.IsNullOrEmpty(nickname) ? ("Farm" + userNum) : nickname);
+			FarmCreatedOf(userNum);
+			TlLog.Info("farm row created at character creation user=" + userNum
+				+ " name=" + nickname + " (tbluserfarm)");
 		}
 
 		private static bool FarmPublicOf(int unique)
@@ -5718,20 +6181,73 @@ namespace TalesLand
 
 		private static byte[] FarmInfo(int unique, string name, bool silent)
 		{
-			// 334 sub = 18. Client parse site 0x950A71:
-			//   U32 result          -- must be 0, otherwise it reads one more U32
-			//                          and reports a failure instead of the farm
-			//   Farm struct         -- deserialized by 0x919970
-			//   U8 flag             -- 0 = also fire the "my farm changed" notify
-			//                          (vtable +0x5F8), non-zero = silent
-			// The reply used to carry sub 24, which the client dispatches to a
-			// completely different handler (idx 9 -> 0x95109E), so myFarm was
-			// never populated no matter how many times we sent it.
+			// ==============================================================
+			// v57 -- 信封从 sub 18 换成 sub 24（FARM_GET_MY_FARM_INFO_OK）。
+			//
+			// 旧注释说「sub 24 走的是完全不同的 handler，所以 myFarm 填不进去」
+			// —— 这条结论是错的。实测两个解析点：
+			//
+			//   idx 6 = 0x950A71  sub 18 FARM_CREATE_FARM_FAILED
+			//     U32 result
+			//     Farm struct -> 先解析到临时对象，再 0x59A510 拷贝进 myFarm
+			//     U8 flag     -> flag==0 触发 vtable+0x5F8
+			//                    = 「ファームを作成するのに成功しました。」弹窗
+			//
+			//   idx 9 = 0x95109E  sub 24 FARM_GET_MY_FARM_INFO_OK      ★
+			//     U32 result  (0=成功；非 0 会再读一个 U32 走 +0x670 失败分支)
+			//     Farm struct -> 0x919970 **直接写进 myFarm(singleton+0xA8D8)**
+			//     call vtable+0x66C(edi=&myFarm)   <- 把 myFarm 交给农场管理器
+			//                                         刷新已打开窗口的副本
+			//     没有尾部 flag 字节
+			//
+			// 关键差别就在最后那一行：sub 24 会把 &myFarm 推给 vtable+0x66C，
+			// 农场窗口因此能刷新自己那份副本（窗口创建时 0x80508C 拷的
+			// [esi+0x40]）。sub 18 推的是 +0x5F8，那是「农场变了」的提示，
+			// 不刷新副本。副本里 farmUnique 一直是 0 -> 点「Myファームに入る」
+			// 走 0x805AFF 无农场分支 -> 0x805B47 -> 0x804B10 ->
+			// 去开 gui\Farm\FarmTicketBuy.gui -> 这个 gui 在任何 pkg 里都没有
+			// -> 「ユーザーインターフェイスを作成することができません。
+			//     gui\Farm\FarmTicketBuy.gui: Cannot open file!」
+			//
+			// 所以信封固定用 sub 24（FARM_GET_MY_FARM_INFO_OK），不再提供退回
+			// sub 18 的开关 —— sub 18 推的是 +0x5F8「农场变了」提示，不刷新
+			// 客户端那份 myFarm 副本，用了就回到「点不进去农场」的老毛病。
+			// ==============================================================
 			TlWriter body = TlWriter.Bare(80);
 			body.U32(0);
 			WriteFarm(body, unique, name);
-			body.Bool(silent);
-			return FarmWrap(FarmMyFarmInfoAck, body.Payload());
+			byte[] payload = body.Payload();
+			return FarmWrap((int)TlFarmPacket.FARM_GET_MY_FARM_INFO_OK, payload);
+		}
+
+		/// <summary>
+		/// v63 -- 主动把 myFarm 推给客户端（sub 24，silent=true）。
+		///
+		/// 客户端只在「农场窗口构造函数」里拷一次 myFarm（见 CHANNEL_LIST_REQ
+		/// 处的反汇编注释）。拷贝那一刻 myFarm 是空的，整个窗口就永久停在
+		/// 「无农场 / 無料体験」状态，按鈕直接去开 FarmTicketBuy.gui。
+		/// 所以凡是「玩家可能马上要开农场窗口」的时刻都要推一次。
+		/// </summary>
+		private static void PushMyFarm(NetworkStream stream, TlLink link, Session session, TlDb db)
+		{
+			if (stream == null || link == null || session == null)
+			{
+				return;
+			}
+			int selfFarm = ResolveFarmId(0, session);
+			if (selfFarm <= 0)
+			{
+				return;
+			}
+			string nick = db != null ? NicknameOf(db, session.AccountId ?? 0) : "";
+			try
+			{
+				Send(stream, link, FarmInfo(selfFarm, FarmNameOf(selfFarm, nick), true));
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("push my farm failed: " + ex.Message);
+			}
 		}
 
 		// Several farm commands carry a farmUnique field in which the client
@@ -6089,72 +6605,19 @@ namespace TalesLand
 			// build. Always send a live period.
 			//
 			// ------------------------------------------------------------------
-			// v31: the deadline is "now + 30 days" (hot, farmdays=N).
+			// 租期。两个 u64 填同一个活的时间戳：
 			//
-			// MyFarmJoin (client 0x805720) reads [farmManager+0xA920] -- which is
-			// farm struct +0x48, i.e. the FIRST u64 on the wire -- and compares it
-			// with "now" as a signed 64-bit value; only `jg` reaches
-			// requestFarmJoinRoom (0x935FC0, the function that actually sends
-			// farm op 0). The same value is what 0x805A0E (MyFarmJoin),
-			// 0x85837E (farm window) and 0x6E42B2 (shared helper) subtract from
-			// "now" before popping MSG_FARM_EXPIRED_PERIOD.
+			//   +0x48 -- MyFarmJoin(0x8059E4) 拿它减 now，差值必须非负，否则
+			//            跳到 0x805A02 去开 gui\farm\FarmTicketBuy.gui，而这个
+			//            gui 在本版本任何 pkg 里都不存在 ->「Cannot open file」。
+			//   +0x50 -- 农场窗口当成「农场日期」打印的那个槽。
 			//
-			// v25..v30 put FarmPeriodStart (2026-01-01, already past) there, so
-			// that check could never pass and the park-clown "my farm" button
-			// never emitted op 0. v31 fills BOTH u64s with now+N days, which is
-			// a live period no matter which of the two the client reads.
-			//
-			//   farmu64=created -> both u64 = farm creation stamp  (DEFAULT, v37)
-			//   farmu64=now    -> both u64 = now + farmdays, unix ms  (v31 default)
-			//   farmu64=start  -> 2026-01-01 + 2099-12-31 FILETIME (16:59 behaviour)
-			//   farmu64=end    -> both u64 = 2099-12-31 FILETIME   (old experiment)
-			//   farmu64=ft     -> both u64 = now + farmdays, FILETIME (fallback)
-			//
-			// v37 moved the default to "created": once CheckFarmPeirod is 0 the
-			// client skips the 0x8059E4..0x805A00 comparison entirely
-			// (0x8059CE `test ebx,ebx / je 0x805A55`), so +0x48 no longer has to
-			// sit in the future. Both slots can then carry the creation stamp,
-			// which is what the retail farm list prints under 【マイファーム】.
-			// If a build ever re-enables the check, set farmu64=now in
-			// friendopt.ini to put the deadline back (no rebuild needed).
-			// FROZEN v37 -- 默认必须是 created：CheckFarmPeirod=0 时客户端
-			// 0x8059CE 直接跳过期限比较，两个 u64 就是纯展示字段，
-			// 填生成日期才能让【我的农场】显示农场生成日。
-			string u64Mode = FriendOpt("farmu64", "created").Trim().ToLowerInvariant();
-			ulong periodA;
-			ulong periodB;
-			if (u64Mode == "start")
-			{
-				periodA = FarmPeriodStart;
-				periodB = FarmPeriodEnd;
-			}
-			else if (u64Mode == "end")
-			{
-				periodA = FarmPeriodEnd;
-				periodB = FarmPeriodEnd;
-			}
-			else if (u64Mode == "ft")
-			{
-				periodA = (ulong)DateTime.UtcNow.AddDays(FarmDays()).ToFileTimeUtc();
-				periodB = periodA;
-			}
-			else if (u64Mode == "created")
-			{
-				// Everything is the creation stamp: no rental at all.
-				periodA = FarmCreatedOf(unique);
-				periodB = periodA;
-			}
-			else
-			{
-				// +0x48 is what MyFarmJoin (0x8059E4) subtracts from "now" and
-				// requires to be positive, so it has to stay in the future or the
-				// client refuses to send op 0. +0x50 is the one the farm window
-				// prints as the farm's date, and in the retail game that date is
-				// the day the farm was made. Keeping them different lets us tell
-				// which slot the window actually reads.
-				periodA = FarmDeadlineUnixMs();
-				periodB = FarmCreatedOf(unique);
-			}
+			// 实机上「第一个 2099 + 第二个生成日」仍然被判成过期，所以两个槽
+			// 一律填同一个期限。FarmDays()==0 时它是 2099-12-31 00:00 UTC 的
+			// unix 毫秒，无论客户端比哪个槽都远在未来。
+			// ------------------------------------------------------------------
+			ulong periodA = FarmDeadlineUnixMs();
+			ulong periodB = periodA;
 			string farmName = FarmNameOf(unique, name);
 			if (string.IsNullOrEmpty(farmName))
 			{
@@ -6168,8 +6631,7 @@ namespace TalesLand
 				TlLog.Warn("farm name missing for " + unique + " -> '" + farmName + "'");
 			}
 			bool isPublic = FarmPublicOf(unique);
-			TlLog.Info("farm period mode=" + u64Mode
-				+ " farm=" + unique
+			TlLog.Info("farm period farm=" + unique
 				+ " a=" + periodA + " b=" + periodB
 				+ " days=" + FarmDays());
 			// Ansi (Big5) instead of String (Latin1): the farm name is the same
@@ -6983,7 +7445,9 @@ namespace TalesLand
 				w.String(row.Key).String(row.Value ?? "");
 			}
 			TlLog.Info("server settings " + rows.Count + " rows, farmperiod=" + period
-				+ " periodSent=" + (inject ? period : "db"));
+				+ " periodSent=" + (inject ? period : "db")
+				+ " keys=[" + string.Join(",", rows.ConvertAll(
+					delegate(KeyValuePair<string, string> kv) { return kv.Key + "=" + kv.Value; }).ToArray()) + "]");
 			return w.Payload();
 		}
 

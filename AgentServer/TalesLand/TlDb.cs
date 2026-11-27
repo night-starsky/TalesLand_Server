@@ -17,6 +17,25 @@ namespace TalesLand
 		public long ExpireUnix;
 	}
 
+	/// <summary>
+	/// One row of tbluserfarm (v58). Mirrors farmstate.ini's
+	/// id=name|public|talking|max|created plus the columns the retail farm
+	/// tables carried (owner, notice, password, map type).
+	/// </summary>
+	public sealed class TlFarmRow
+	{
+		public int FarmUnique;
+		public int OwnerNum;
+		public string Name = "";
+		public bool Public = true;
+		public bool Talking;
+		public int MaxUsers = 20;
+		public long CreatedUnixMs;
+		public string Notice = "";
+		public string Password = "";
+		public int MapType;
+	}
+
 	public sealed class TlCapsulePrize
 	{
 		public int Index;
@@ -888,6 +907,268 @@ namespace TalesLand
 				cmd.Parameters.AddWithValue("@u", userNum);
 				cmd.Parameters.AddWithValue("@q", questNum);
 				return cmd.ExecuteNonQuery() > 0;
+			}
+		}
+
+		// ==================================================================
+		// v58 -- 农场数据表 tbluserfarm
+		//
+		// 农场原本只存在 farmstate.ini（id=name|public|talking|max|created）。
+		// 用户指出「农场这种问题，就是缺数据表」，这里按 v53（tbluserquest）
+		// 的同一套做法补上：DB 优先，ini 只做一次性迁移与兼容回写。
+		// ==================================================================
+		public void EnsureFarmSchema()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"CREATE TABLE IF NOT EXISTS `tbluserfarm` (" +
+				"`fdFarmUnique` BIGINT NOT NULL," +
+				"`fdOwnerNum` BIGINT NOT NULL DEFAULT 0," +
+				"`fdName` VARCHAR(64) NOT NULL DEFAULT ''," +
+				"`fdPublic` TINYINT NOT NULL DEFAULT 1," +
+				"`fdTalking` TINYINT NOT NULL DEFAULT 0," +
+				"`fdMaxUsers` INT NOT NULL DEFAULT 20," +
+				"`fdCreatedUnixMs` BIGINT NOT NULL DEFAULT 0," +
+				"`fdNotice` VARCHAR(255) NOT NULL DEFAULT ''," +
+				"`fdPassword` VARCHAR(32) NOT NULL DEFAULT ''," +
+				"`fdMapType` INT NOT NULL DEFAULT 0," +
+				"`fdUpdateTime` DATETIME NULL," +
+				"PRIMARY KEY (`fdFarmUnique`)," +
+				"KEY `idx_owner` (`fdOwnerNum`)" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", c))
+			{
+				cmd.ExecuteNonQuery();
+			}
+		}
+
+		public long FarmRowCount()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand("SELECT COUNT(*) FROM `tbluserfarm`", c))
+			{
+				return Convert.ToInt64(cmd.ExecuteScalar());
+			}
+		}
+
+		// ------------------------------------------------------------------
+		// v60 -- 给「v59 之前就存在的角色」补农场行。
+		//
+		// v59 只在 CREATE_CHARACTER_REQ 里插行，老帐号（本机是 userNum 1/2）
+		// 从来没走过那条路，于是 tbluserfarm 里没有它们的行：
+		//   · 别人从 TalesBook 点进它们的农场 -> ResolveFarmId 仍然回 userNum，
+		//     但 FarmNameOf 只能回退成昵称，MaxUsers/created 全是默认值；
+		//   · 一旦 SaveFarmState 跑一次，这些「凭空」的农场才被写进表，
+		//     时间点是「今天」，跟真实建号时间不符。
+		// 所以启动时按 userinfo 全表对齐一次，幂等，重复跑不会多插。
+		//
+		// 本服约定 farmUnique == fdUserNum（见 TlAgent.ResolveFarmId），
+		// 因此 fdOwnerNum 直接填同一个值；created 取 userinfo.fdInsertTime
+		// （服务器本地墙钟，与 TlAgent.AccountCreatedOf 的算法一致）。
+		// ------------------------------------------------------------------
+		public int BackfillFarms()
+		{
+			int inserted = 0;
+			using (MySqlConnection c = Open())
+			{
+				using (MySqlCommand cmd = new MySqlCommand(
+					"INSERT INTO `tbluserfarm` (`fdFarmUnique`,`fdOwnerNum`,`fdName`,`fdPublic`," +
+					"`fdTalking`,`fdMaxUsers`,`fdCreatedUnixMs`,`fdNotice`,`fdPassword`," +
+					"`fdMapType`,`fdUpdateTime`) " +
+					"SELECT u.`fdUserNum`, u.`fdUserNum`, " +
+					"IFNULL(NULLIF(u.`fdNickname`,''), CONCAT('Farm',u.`fdUserNum`)), " +
+					"1,0,20, IFNULL(UNIX_TIMESTAMP(u.`fdInsertTime`),0)*1000, " +
+					"'','',0,NOW() " +
+					"FROM `userinfo` u LEFT JOIN `tbluserfarm` f " +
+					"ON f.`fdFarmUnique` = u.`fdUserNum` " +
+					"WHERE f.`fdFarmUnique` IS NULL", c))
+				{
+					inserted = cmd.ExecuteNonQuery();
+				}
+				// 早期迁移（v58 从 farmstate.ini 搬过来）没写 owner，补成约定值。
+				using (MySqlCommand cmd = new MySqlCommand(
+					"UPDATE `tbluserfarm` SET `fdOwnerNum`=`fdFarmUnique` " +
+					"WHERE `fdOwnerNum`=0", c))
+				{
+					cmd.ExecuteNonQuery();
+				}
+			}
+			return inserted;
+		}
+
+		/// <summary>
+		/// All farm rows, keyed by farmUnique. OwnerNum is 0 when unknown.
+		/// </summary>
+		public Dictionary<int, TlFarmRow> LoadFarms()
+		{
+			Dictionary<int, TlFarmRow> rows = new Dictionary<int, TlFarmRow>();
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT `fdFarmUnique`,`fdOwnerNum`,`fdName`,`fdPublic`,`fdTalking`," +
+				"`fdMaxUsers`,`fdCreatedUnixMs`,`fdNotice`,`fdPassword`,`fdMapType` " +
+				"FROM `tbluserfarm`", c))
+			using (MySqlDataReader rd = cmd.ExecuteReader())
+			{
+				while (rd.Read())
+				{
+					TlFarmRow row = new TlFarmRow();
+					row.FarmUnique = Convert.ToInt32(rd.GetValue(0));
+					row.OwnerNum = Convert.ToInt32(rd.GetValue(1));
+					row.Name = rd.IsDBNull(2) ? "" : rd.GetString(2);
+					row.Public = Convert.ToInt32(rd.GetValue(3)) != 0;
+					row.Talking = Convert.ToInt32(rd.GetValue(4)) != 0;
+					row.MaxUsers = Convert.ToInt32(rd.GetValue(5));
+					row.CreatedUnixMs = Convert.ToInt64(rd.GetValue(6));
+					row.Notice = rd.IsDBNull(7) ? "" : rd.GetString(7);
+					row.Password = rd.IsDBNull(8) ? "" : rd.GetString(8);
+					row.MapType = Convert.ToInt32(rd.GetValue(9));
+					rows[row.FarmUnique] = row;
+				}
+			}
+			return rows;
+		}
+
+		public void UpsertFarm(TlFarmRow row)
+		{
+			if (row == null || row.FarmUnique <= 0)
+			{
+				return;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"INSERT INTO `tbluserfarm` (`fdFarmUnique`,`fdOwnerNum`,`fdName`,`fdPublic`," +
+				"`fdTalking`,`fdMaxUsers`,`fdCreatedUnixMs`,`fdNotice`,`fdPassword`,`fdMapType`,`fdUpdateTime`) " +
+				"VALUES (@u,@o,@n,@p,@t,@m,@c,@no,@pw,@mt,NOW()) " +
+				"ON DUPLICATE KEY UPDATE `fdOwnerNum`=VALUES(`fdOwnerNum`),`fdName`=VALUES(`fdName`)," +
+				"`fdPublic`=VALUES(`fdPublic`),`fdTalking`=VALUES(`fdTalking`)," +
+				"`fdMaxUsers`=VALUES(`fdMaxUsers`),`fdCreatedUnixMs`=VALUES(`fdCreatedUnixMs`)," +
+				// v60 -- 公告/密码/地形这三列目前没有内存副本（TlAgent.FarmRowOf
+				// 只会填 0/空串），直接覆盖会把以后写进去的值擦掉。空值一律
+				// 保留库里原值，非空才更新。
+				"`fdNotice`=IF(VALUES(`fdNotice`)='',`fdNotice`,VALUES(`fdNotice`))," +
+				"`fdPassword`=IF(VALUES(`fdPassword`)='',`fdPassword`,VALUES(`fdPassword`))," +
+				"`fdMapType`=IF(VALUES(`fdMapType`)=0,`fdMapType`,VALUES(`fdMapType`))," +
+				"`fdUpdateTime`=NOW()", c))
+			{
+				cmd.Parameters.AddWithValue("@u", row.FarmUnique);
+				cmd.Parameters.AddWithValue("@o", row.OwnerNum);
+				cmd.Parameters.AddWithValue("@n", row.Name ?? "");
+				cmd.Parameters.AddWithValue("@p", row.Public ? 1 : 0);
+				cmd.Parameters.AddWithValue("@t", row.Talking ? 1 : 0);
+				cmd.Parameters.AddWithValue("@m", row.MaxUsers);
+				cmd.Parameters.AddWithValue("@c", row.CreatedUnixMs);
+				cmd.Parameters.AddWithValue("@no", row.Notice ?? "");
+				cmd.Parameters.AddWithValue("@pw", row.Password ?? "");
+				cmd.Parameters.AddWithValue("@mt", row.MapType);
+				cmd.ExecuteNonQuery();
+			}
+		}
+
+		// ==================================================================
+		// v59 -- 农场佈置/購買的物件表 tbluserfarmitem
+		//
+		// 原本只存在 farmitems.ini（id=itemDesc,itemDesc,...），也就是
+		// 「農場購買/佈置只改記憶體、沒寫資料庫」的那一半。現在按同一套
+		// DB 優先模式補上。
+		//
+		// 目前 op 29（FARM_PLACE_FARM_ITEM_REQ）只帶 itemDescNum 清單，
+		// 沒有座標；op 47/48（提交地圖擺放）還沒實作，所以 x/y/layer/rotate
+		// 先建好欄位留著，等那兩條 op 接上再填。
+		// ==================================================================
+		public void EnsureFarmItemSchema()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"CREATE TABLE IF NOT EXISTS `tbluserfarmitem` (" +
+				"`fdFarmUnique` BIGINT NOT NULL," +
+				"`fdSeq` INT NOT NULL," +
+				"`fdItemDescNum` INT NOT NULL," +
+				"`fdPosX` INT NOT NULL DEFAULT 0," +
+				"`fdPosY` INT NOT NULL DEFAULT 0," +
+				"`fdLayer` INT NOT NULL DEFAULT 0," +
+				"`fdRotate` INT NOT NULL DEFAULT 0," +
+				"`fdUpdateTime` DATETIME NULL," +
+				"PRIMARY KEY (`fdFarmUnique`,`fdSeq`)," +
+				"KEY `idx_item` (`fdItemDescNum`)" +
+				") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", c))
+			{
+				cmd.ExecuteNonQuery();
+			}
+		}
+
+		public long FarmItemRowCount()
+		{
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand("SELECT COUNT(*) FROM `tbluserfarmitem`", c))
+			{
+				return Convert.ToInt64(cmd.ExecuteScalar());
+			}
+		}
+
+		public Dictionary<int, List<int>> LoadFarmItems()
+		{
+			Dictionary<int, List<int>> map = new Dictionary<int, List<int>>();
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT `fdFarmUnique`,`fdItemDescNum` FROM `tbluserfarmitem` " +
+				"ORDER BY `fdFarmUnique`,`fdSeq`", c))
+			using (MySqlDataReader rd = cmd.ExecuteReader())
+			{
+				while (rd.Read())
+				{
+					int farm = Convert.ToInt32(rd.GetValue(0));
+					int item = Convert.ToInt32(rd.GetValue(1));
+					List<int> list;
+					if (!map.TryGetValue(farm, out list))
+					{
+						list = new List<int>();
+						map[farm] = list;
+					}
+					list.Add(item);
+				}
+			}
+			return map;
+		}
+
+		/// <summary>
+		/// Replace one farm's placed-item list atomically (delete + insert).
+		/// </summary>
+		public void ReplaceFarmItems(int farmUnique, List<int> items)
+		{
+			if (farmUnique <= 0)
+			{
+				return;
+			}
+			using (MySqlConnection c = Open())
+			{
+				using (MySqlTransaction tx = c.BeginTransaction())
+				{
+					using (MySqlCommand del = new MySqlCommand(
+						"DELETE FROM `tbluserfarmitem` WHERE `fdFarmUnique`=@f", c, tx))
+					{
+						del.Parameters.AddWithValue("@f", farmUnique);
+						del.ExecuteNonQuery();
+					}
+					if (items != null)
+					{
+						for (int i = 0; i < items.Count; i++)
+						{
+							if (items[i] <= 0)
+							{
+								continue;
+							}
+							using (MySqlCommand ins = new MySqlCommand(
+								"INSERT INTO `tbluserfarmitem` (`fdFarmUnique`,`fdSeq`,`fdItemDescNum`,`fdUpdateTime`) " +
+								"VALUES (@f,@s,@i,NOW())", c, tx))
+							{
+								ins.Parameters.AddWithValue("@f", farmUnique);
+								ins.Parameters.AddWithValue("@s", i);
+								ins.Parameters.AddWithValue("@i", items[i]);
+								ins.ExecuteNonQuery();
+							}
+						}
+					}
+					tx.Commit();
+				}
 			}
 		}
 
