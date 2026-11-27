@@ -2271,6 +2271,26 @@ namespace TalesLand
 					w.U32(0).U32(0).U32(n).U32(0).U32(0).U32(0);
 				}
 				Send(stream, link, w.Payload());
+				// ==========================================================
+				// v63 -- 在这里补推 myFarm。
+				//
+				// 农场窗口【只在自己的构造函数里】把 myFarm 拷进窗口副本：
+				//   0x80507C  call 0x94fcd0
+				//   0x805081  add  eax,0xA8D8        ; &myFarm
+				//   0x805086  lea  edi,[esi+0x40]    ; 窗口副本
+				//   0x80508C  call 0x59A510          ; 副本 = myFarm
+				//   0x805091  cmp  [edi],ebx
+				//   0x805093  jg   0x8051E5          ; 副本有 farmUnique -> 正常
+				//            否则整窗进「无农场」状态：MSG_NO_KEEP_FARM、
+				//            【マイファーム】【無料体験】、使用期限空白，
+				//            按鈕直通 0x805AFF -> 0x805B47 -> FarmTicketBuy.gui
+				//
+				// 副本只在构造那一刻拷一次。而窗口是点 NPC 的瞬间构造的，
+				// 客户端那时才发 op15/op12 —— 我们等回包再推 sub24 已经晚了。
+				// 频道列表请求在大厅里每 5 秒来一次，在这里推就等于
+				// 「窗口构造时 myFarm 必然是满的」。
+				// ==========================================================
+				PushMyFarm(stream, link, session, db);
 				TlLog.Info("channel list kind " + gameKind + " -> 1,2,3");
 				return;
 			}
@@ -2805,6 +2825,9 @@ namespace TalesLand
 					SendRoomNotes(TakeSeat(userNum));
 				}
 				CloseChatFarmOnLeave(wasRoom, userNum);
+				// v63 -- 出农场/出房间后立刻补推 myFarm：客户端回大厅后
+				// 可能马上开农场窗口，而窗口只在构造时拷一次 myFarm。
+				PushMyFarm(stream, link, session, db);
 				TlLog.Info("leave room flag " + flag + " index " + index + " room " + wasRoom);
 				return;
 			}
@@ -6134,6 +6157,36 @@ namespace TalesLand
 		}
 
 		private static string _lastFarmInfoSig;
+
+		/// <summary>
+		/// v63 -- 主动把 myFarm 推给客户端（sub 24，silent=true）。
+		///
+		/// 客户端只在「农场窗口构造函数」里拷一次 myFarm（见 CHANNEL_LIST_REQ
+		/// 处的反汇编注释）。拷贝那一刻 myFarm 是空的，整个窗口就永久停在
+		/// 「无农场 / 無料体験」状态，按鈕直接去开 FarmTicketBuy.gui。
+		/// 所以凡是「玩家可能马上要开农场窗口」的时刻都要推一次。
+		/// </summary>
+		private static void PushMyFarm(NetworkStream stream, TlLink link, Session session, TlDb db)
+		{
+			if (stream == null || link == null || session == null)
+			{
+				return;
+			}
+			int selfFarm = ResolveFarmId(0, session);
+			if (selfFarm <= 0)
+			{
+				return;
+			}
+			string nick = db != null ? NicknameOf(db, session.AccountId ?? 0) : "";
+			try
+			{
+				Send(stream, link, FarmInfo(selfFarm, FarmNameOf(selfFarm, nick), true));
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("push my farm failed: " + ex.Message);
+			}
+		}
 
 		// Several farm commands carry a farmUnique field in which the client
 		// writes 0 to mean "my own farm". Feeding that 0 into the Farm struct
