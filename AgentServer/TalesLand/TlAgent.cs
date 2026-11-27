@@ -2568,6 +2568,23 @@ namespace TalesLand
 					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
 					Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
 					CompleteQuestOf(session.AccountId ?? 0, bookQuest);
+
+					// FROZEN v48 -- 任务完成后发「综合奖励」，用奖励类型 800 点亮门禁位。
+					// 原理见 BookFlag() 上方那段反汇编注释。发一次就够，bookstate.ini 记帐。
+					uint bookFlag = BookFlag();
+					if (bookFlag != 0)
+					{
+						int acct = session.AccountId ?? 0;
+						if (BookGrantOnce(acct))
+						{
+							byte[] rewardBody = IntegratedRewardBody(0u, 0x320, unchecked((int)bookFlag));
+							Send(stream, link, new TlWriter((int)TlAgentPacket.INEGRATED_REWARD_GIVE_REWARD_OK)
+								.Bytes(rewardBody).Payload());
+							TlLog.Info("talesbook unlock reward sent flag=0x" + bookFlag.ToString("X")
+								+ " account=" + acct
+								+ " body=" + BitConverter.ToString(rewardBody).Replace("-", ""));
+						}
+					}
 					TlLog.Info("quest book auto accept+complete " + bookQuest);
 				}
 				return;
@@ -4916,6 +4933,222 @@ namespace TalesLand
 				}
 			}
 			return new List<int>();
+		}
+
+		// ==================================================================
+		// FROZEN v48 -- 「任务完成 -> 童话书解锁」的真实通路。
+		//
+		// ★ 门禁在哪（trgame.exe 原版，未打任何补丁）：
+		//   开书命令 0x8B6 的 handler 在 0x40754C 判门禁：
+		//       0x40754C  call 0x94FCD0          ; eax = 全局单例 0xCB0DC0
+		//       0x407551  test byte [eax+0xAA18], 0x20
+		//       0x407558  jle  0x407600          ; 该位为 0 -> 直接返回，不开书
+		//       0x40755E  call 0x84CF80          ; UserBook 单例
+		//       0x407565  call 0x84D9B0          ; 正常开书
+		//   所以门禁 = 单例 +0xAA18（绝对地址 0xCB3DE0）的 bit 0x20。
+		//
+		//   注：test 后面跟 jle 看着别扭，其实是 MSVC 的正常产物 ——
+		//   test byte,0x20 的结果 bit7 恒为 0，故 SF=0、OF=0，
+		//   jle(=ZF||SF!=OF) 退化成 jz。同理另外 4 处读点用的是 setg，
+		//   也退化成「该位被置位」。原版逻辑是对的，不是 bug。
+		//
+		// ★ 谁能置这个位：全 exe 只有一处 SetFlag 实现
+		//       0x59A450  mov edx,[ecx+0xAA18]
+		//       0x59A456  mov eax,[esp+4]
+		//       0x59A45A  or  edx,eax
+		//       0x59A45C  mov [ecx+0xAA18],edx
+		//       0x59A462  ret 4
+		//   而它全 exe 只有一个调用点：
+		//       0x95FB09  cmp  eax,0x320         ; 奖励类型 800
+		//       0x95FB0E  jne  0x95FB1F
+		//       0x95FB10  mov  ecx,[ebp-0x343B4] ; 奖励数值
+		//       0x95FB17  lea  ecx,[esi-4]       ; this = 0xCB0DC0
+		//       0x95FB1A  call 0x59A450          ; 置位
+		//   这段在 opcode 512 的 handler 里（主分发表 0x963E38 第 512 项 -> 0x95FA1A），
+		//   枚举名 INEGRATED_REWARD_GIVE_REWARD_OK = 512。
+		//   旁证：分发表 506/507/508/509/511/512 与枚举
+		//   ANNIVERSARY_OBJECT_ACTION_OK/FAILED、ADD_OBJECT_VALUE_OK、
+		//   UNK_509、ANNIVERSARY_OBJECT_VALUE_OK、本项 完全一一对齐。
+		//
+		// ★ 512 的载荷格式（0x95FA1A 起逐条读出）：
+		//       U32 sourceId                  ; 原样转给 UI，这里给 0
+		//       U32 count
+		//       count × 24 字节 RewardInfo:
+		//         +0x00 I32 type              ; 200 / 500 / 700 / 800
+		//         +0x04 I32 a                 ; 默认 -1
+		//         +0x08 I32 value             ; 800 时 = 要 OR 进去的位掩码
+		//         +0x0C I32 c                 ; 默认 -1
+		//         +0x10 I32 f                 ; 默认 0xBF800000 (= -1.0f)
+		//         +0x14 U8  flag              ; 默认 0
+		//         +0x15..0x17 填充
+		//   24 字节由两处独立确认：构造器 0x8DDC90 逐字段写默认值；
+		//   容器追加 0x6D3040 用魔数 0x2AAAAAAB + sar edx,2 求除以 24。
+		//
+		//   各类型动作：
+		//     0xC8 (200) -> 0x921A40(value)
+		//     0x1F4(500) -> [singleton+0xAA2C] += value
+		//     0x2BC(700) -> [singleton+0xAA28] += value
+		//     0x320(800) -> SetFlag(value)      <-- 功能解锁位
+		//
+		//   也就是说：官方本来就是「任务/活动发奖励 -> 奖励类型 800 -> 解锁功能位」。
+		//   服务端把这条补齐，图标就由游戏自己的逻辑点亮，不改 exe、不改 pkg。
+		//
+		// ★ 为什么只发一次：
+		//   512 除了置位，还会把奖励列表交给 UI 弹「获得奖励」窗
+		//   （0x95FB74 call [edx+0x5E4]，参数 = sourceId + vector<RewardInfo>）。
+		//   343 每次换图都可能重问，所以用 bookstate.ini 记帐，一个账号只发一次。
+		//
+		// ★ 关掉：friendopt.ini 里 bookflag=off（或 =0），回到 v47 行为。
+		// ==================================================================
+		private static readonly HashSet<int> BookGranted = new HashSet<int>();
+		private static readonly object BookStateLock = new object();
+		private static bool _bookStateLoaded;
+		private static string _bookStatePath;
+
+		private static string BookStatePath
+		{
+			get
+			{
+				if (_bookStatePath == null)
+				{
+					_bookStatePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bookstate.ini");
+				}
+				return _bookStatePath;
+			}
+		}
+
+		private static void EnsureBookState()
+		{
+			if (_bookStateLoaded)
+			{
+				return;
+			}
+			lock (BookStateLock)
+			{
+				if (_bookStateLoaded)
+				{
+					return;
+				}
+				_bookStateLoaded = true;
+				try
+				{
+					string path = BookStatePath;
+					if (!File.Exists(path))
+					{
+						return;
+					}
+					foreach (string raw in File.ReadAllLines(path))
+					{
+						string line = raw.Trim();
+						if (line.Length == 0 || line[0] == '#' || line[0] == ';')
+						{
+							continue;
+						}
+						int eq = line.IndexOf('=');
+						if (eq <= 0)
+						{
+							continue;
+						}
+						int userNum;
+						if (!int.TryParse(line.Substring(0, eq).Trim(), out userNum) || userNum <= 0)
+						{
+							continue;
+						}
+						BookGranted.Add(userNum);
+					}
+					TlLog.Info("book state loaded " + BookGranted.Count + " account(s)");
+				}
+				catch (Exception ex)
+				{
+					TlLog.Info("book state load failed: " + ex.Message);
+				}
+			}
+		}
+
+		private static void SaveBookState()
+		{
+			try
+			{
+				List<string> lines = new List<string>();
+				lines.Add("# 已发放过童话书解锁奖励的账号，每行 userNum=flag  (由 v48 自动写入)");
+				List<int> ids = new List<int>(BookGranted);
+				ids.Sort();
+				foreach (int id in ids)
+				{
+					lines.Add(id + "=1");
+				}
+				File.WriteAllLines(BookStatePath, lines.ToArray());
+			}
+			catch (Exception ex)
+			{
+				TlLog.Info("book state save failed: " + ex.Message);
+			}
+		}
+
+		/// <summary>第一次给这个账号发解锁奖励时返回 true，之后一律 false。</summary>
+		private static bool BookGrantOnce(int userNum)
+		{
+			if (userNum <= 0)
+			{
+				return false;
+			}
+			EnsureBookState();
+			lock (BookStateLock)
+			{
+				if (!BookGranted.Add(userNum))
+				{
+					return false;
+				}
+				SaveBookState();
+				return true;
+			}
+		}
+
+		// friendopt.ini: bookflag = 要 OR 进门禁字节的位掩码。
+		//   0x20 / 32 = 默认（反汇编出来的童话书位）
+		//   off / none / 0 / 空 = 不发 512，回到 v47 行为
+		// 支持 0x 前缀十六进制与十进制。读不到就用 0x20。
+		private static uint BookFlag()
+		{
+			string v = FriendOpt("bookflag", "0x20").Trim();
+			if (v.Length == 0
+				|| v == "0"
+				|| string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)
+				|| string.Equals(v, "none", StringComparison.OrdinalIgnoreCase))
+			{
+				return 0u;
+			}
+			try
+			{
+				if (v.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+				{
+					return Convert.ToUInt32(v.Substring(2), 16);
+				}
+				return Convert.ToUInt32(v, 10);
+			}
+			catch (Exception)
+			{
+				return 0x20u;
+			}
+		}
+
+		// opcode 512 的正文：sourceId + count + count × 24 字节 RewardInfo。
+		// 其余字段一律填构造器 0x8DDC90 的默认值，避免 UI 拿到未初始化数据。
+		private static byte[] IntegratedRewardBody(uint sourceId, int type, int value)
+		{
+			TlWriter w = TlWriter.Bare(8 + 24);
+			w.U32(sourceId);
+			w.U32(1u);
+			w.I32(type);
+			w.I32(-1);
+			w.I32(value);
+			w.I32(-1);
+			w.I32(unchecked((int)0xBF800000)); // -1.0f
+			w.U8(0);
+			w.U8(0);
+			w.U8(0);
+			w.U8(0);
+			return w.Payload();
 		}
 
 		// FROZEN v47 -- questinfo 里那个「书任务」的编号；0 = 不补发。
