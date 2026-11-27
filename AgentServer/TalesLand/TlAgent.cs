@@ -2534,8 +2534,13 @@ namespace TalesLand
 			}
 			if (op == (int)TlAgentPacket.GET_QUEST_INFO_EX_REQ)
 			{
-				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_QUEST_INFO_EX_OK).U32(0).Payload());
-				TlLog.Info("quest info -> none");
+				// FROZEN v46 -- 这里不能永远回 U32(0)。童話書图标点亮的依据
+				// 就是这份「已完成任务」列表；恒回 0 等于告诉客户端
+				// 「你一个任务都没做完」，所以任务 100
+				// 「テイルズブックの支給を受ける」永远不算完成，书也就永远灰色。
+				// 格式：U32 count + count × 24 字节（见 QuestInfoBody 的注释）。
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_QUEST_INFO_EX_OK)
+					.Bytes(QuestInfoBody(session)).Payload());
 				return;
 			}
 			if (op == (int)TlAgentPacket.ANNIVERSARY_OBJECT_VALUE_REQ)
@@ -2693,6 +2698,10 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.COMPLETE_NEW_QUEST_REQ)
 			{
 				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				// FROZEN v46 -- 完成的任务必须落库（queststate.ini）。
+				// 客户端回包只带 quest id，服务端不记的话，下一次 344
+				// 刷新就把它当成没做过 —— 这就是童话书「亮一下就灭」的原因。
+				CompleteQuestOf(session.AccountId ?? 0, quest);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32(quest).Payload());
 				TlLog.Info("complete quest " + quest);
 				return;
@@ -4705,6 +4714,218 @@ namespace TalesLand
 				return;
 			}
 			TlLog.Info("room sub " + sub + " bytes=" + reader.Remaining);
+		}
+
+		// ------------------------------------------------------------------
+		// Quest completion state (TalesBook unlock).
+		//
+		// Why this exists at all: the 童話書 (TalesBook) button in the top-right
+		// corner stays GREY until the client believes the player owns the book.
+		// The book is handed out by quest 100 「テイルズブックの支給を受ける」
+		// (essennewquest.fdQuestNum = 100, fdQuestType = 1, NPC 32 = the clown
+		// in the town square), and the client decides "owned" from its
+		// COMPLETED-QUEST LIST - which it only ever gets from packet 344
+		// (GET_QUEST_INFO_EX_OK).  We used to answer that with a bare U32(0),
+		// i.e. "you have completed zero quests", so the moment anything
+		// refreshed the list the icon dropped back to grey.  That is exactly
+		// the "点不亮" the user sees: the icon lights for one frame right after
+		// the report (the client's local callback), then reverts.
+		//
+		// Wire format of 344, decoded from the client's own handler 0x95DDF5
+		// (dispatch table 0x963E38, index 344):
+		//     U32 count
+		//     count * 24 raw bytes        <- 0x921480 = reader->ReadBytes(dst, 0x18)
+		// The client then builds a lookup key from dwords 0, 1 and 3
+		// (0x95DE45..0x95DE4E calls 0x8CCD30(a,b,c) which is just a 3-dword
+		// tuple constructor), so those three are the identity fields and
+		// dword 3 is the state.
+		//
+		// friendopt.ini:  questinfo=100  (default) report quest 100 as completed
+		//                 questinfo=<n>  report quest <n> as completed
+		//                 questinfo=all  report every quest this account has
+		//                                actually completed on this server
+		//                 questinfo=off  keep the old bare U32(0) (icon stays grey)
+		// Read live on every request, so it can be flipped without a rebuild
+		// and without a restart - the client asks again at login. If the client
+		// ever misbehaves at login, set questinfo=off and relog: that restores
+		// byte-for-byte the old reply.
+		// ------------------------------------------------------------------
+		private static readonly Dictionary<int, HashSet<int>> CompletedQuests = new Dictionary<int, HashSet<int>>();
+		private static readonly object QuestStateLock = new object();
+		private static bool _questStateLoaded;
+		private static string _questStatePath;
+
+		private static string QuestStatePath
+		{
+			get
+			{
+				if (_questStatePath == null)
+				{
+					_questStatePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "queststate.ini");
+				}
+				return _questStatePath;
+			}
+		}
+
+		private static void EnsureQuestState()
+		{
+			if (_questStateLoaded)
+			{
+				return;
+			}
+			lock (QuestStateLock)
+			{
+				if (_questStateLoaded)
+				{
+					return;
+				}
+				_questStateLoaded = true;
+				try
+				{
+					string path = QuestStatePath;
+					if (!File.Exists(path))
+					{
+						return;
+					}
+					foreach (string raw in File.ReadAllLines(path))
+					{
+						string line = raw.Trim();
+						if (line.Length == 0 || line[0] == '#' || line[0] == ';')
+						{
+							continue;
+						}
+						int eq = line.IndexOf('=');
+						if (eq <= 0)
+						{
+							continue;
+						}
+						int userNum;
+						if (!int.TryParse(line.Substring(0, eq).Trim(), out userNum) || userNum <= 0)
+						{
+							continue;
+						}
+						HashSet<int> set = new HashSet<int>();
+						foreach (string part in line.Substring(eq + 1).Split(','))
+						{
+							int quest;
+							if (int.TryParse(part.Trim(), out quest) && quest > 0)
+							{
+								set.Add(quest);
+							}
+						}
+						if (set.Count > 0)
+						{
+							CompletedQuests[userNum] = set;
+						}
+					}
+					TlLog.Info("quest state loaded " + CompletedQuests.Count + " account(s)");
+				}
+				catch (Exception ex)
+				{
+					TlLog.Info("quest state load failed: " + ex.Message);
+				}
+			}
+		}
+
+		private static void SaveQuestState()
+		{
+			try
+			{
+				List<string> lines = new List<string>();
+				lines.Add("# 已完成任务，每行 userNum=quest1,quest2,...  (由 op379 自动写入)");
+				foreach (KeyValuePair<int, HashSet<int>> kv in CompletedQuests)
+				{
+					if (kv.Value.Count == 0)
+					{
+						continue;
+					}
+					List<int> ids = new List<int>(kv.Value);
+					ids.Sort();
+					lines.Add(kv.Key + "=" + string.Join(",", ids.ConvertAll(x => x.ToString()).ToArray()));
+				}
+				File.WriteAllLines(QuestStatePath, lines.ToArray());
+			}
+			catch (Exception ex)
+			{
+				TlLog.Info("quest state save failed: " + ex.Message);
+			}
+		}
+
+		private static void CompleteQuestOf(int userNum, int questNum)
+		{
+			if (userNum <= 0 || questNum <= 0)
+			{
+				return;
+			}
+			EnsureQuestState();
+			lock (QuestStateLock)
+			{
+				HashSet<int> set;
+				if (!CompletedQuests.TryGetValue(userNum, out set))
+				{
+					set = new HashSet<int>();
+					CompletedQuests[userNum] = set;
+				}
+				if (set.Add(questNum))
+				{
+					SaveQuestState();
+				}
+			}
+		}
+
+		private static List<int> CompletedQuestsOf(int userNum)
+		{
+			EnsureQuestState();
+			lock (QuestStateLock)
+			{
+				HashSet<int> set;
+				if (userNum > 0 && CompletedQuests.TryGetValue(userNum, out set))
+				{
+					List<int> ids = new List<int>(set);
+					ids.Sort();
+					return ids;
+				}
+			}
+			return new List<int>();
+		}
+
+		// 344 body. See the block comment above for the layout.
+		private static byte[] QuestInfoBody(Session session)
+		{
+			string mode = FriendOpt("questinfo", "100").Trim().ToLowerInvariant();
+			List<int> quests = new List<int>();
+			if (mode.Length == 0 || mode == "off" || mode == "0" || mode == "none")
+			{
+				TlLog.Info("quest info -> off (bare U32 0, book icon stays grey)");
+				return TlWriter.Bare(8).U32(0).Payload();
+			}
+			if (mode == "all")
+			{
+				quests = CompletedQuestsOf(session.AccountId ?? 0);
+			}
+			else
+			{
+				int forced;
+				if (!int.TryParse(mode, out forced) || forced <= 0)
+				{
+					forced = 100;
+				}
+				quests.Add(forced);
+			}
+			TlWriter w = TlWriter.Bare(8 + quests.Count * 24);
+			w.U32((uint)quests.Count);
+			foreach (int q in quests)
+			{
+				w.U32((uint)q);   // +0x00 questNum   (identity)
+				w.U32(1);         // +0x04 questType  (1 = 通常, quest 100 is type 1)
+				w.U32(0);         // +0x08
+				w.U32(2);         // +0x0C state      (identity; 2 = completed)
+				w.U32(0);         // +0x10
+				w.U32(0);         // +0x14
+			}
+			TlLog.Info("quest info -> " + quests.Count + " row(s) mode=" + mode
+				+ " [" + string.Join(",", quests.ConvertAll(x => x.ToString()).ToArray()) + "]");
+			return w.Payload();
 		}
 
 		// ------------------------------------------------------------------
