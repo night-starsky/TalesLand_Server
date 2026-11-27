@@ -33,14 +33,9 @@ namespace TalesLand
 		//         farmperiod 必须下发 0。
 		//   2) 【我的农场】显示的不是农场生成日期
 		//      -> 根因：+0x48 被当成租期闸门填了未来值。
-		//      -> 守卫（v49 修正）：+0x48 必须填未来值，+0x50 填生成日期。
-		//         v37 曾经把两个都填生成日期（farmu64=created），理由是
-		//         CheckFarmPeirod=0 时 MyFarmJoin(0x8059CE) 会跳过 64 位比较；
-		//         但农场窗口那条路 0x85837E 是硬比较、没有开关，结果一点
-		//         「Myファームに入る」就弹「使用期限が終了したファームには
-		//         接続することができません。」。现在 farmu64=permanent：
-		//         +0x48 = 2099-12-31 unix ms（过检查），
-		//         +0x50 = FarmCreatedOf()（窗口显示生成日）。
+		//      -> 守卫：CheckFarmPeirod=0 时 0x8059CE 直接跳过 0x8059E4 那段
+		//         64 位比较，所以 +0x48 可以填过去；WriteFarm 用
+		//         farmu64=created，两个 u64 都填 FarmCreatedOf()。
 		//         生成日期优先取 userinfo.fdInsertTime（账号创建日）。
 		//   3) 道具显示「使用期限已満了」/ 日期 1970年01月01日 09時00分
 		//      -> 根因：DB 里 110 行真的过期了（旧默认 30 天租期），旧代码
@@ -199,8 +194,7 @@ namespace TalesLand
 		//                                     （full 会让客户端闪退：ulong.MaxValue
 		//                                      被格式化成公元 6 万年）
 		//   itemlease    = "keep"     L6277  已过期道具当永久，不盖「使用期限已満了」
-		//   farmu64      = "permanent" L6170  +0x48=2099（过期限检查）
-		//                                     +0x50=生成日期（窗口显示）
+		//   farmu64      = "created"  L5667  农场结构体两个 u64 都填生成日期
 		//   farmperiod   = "0"        L6468  下发 CheckFarmPeirod=0
 		//                                     （=1 会每次进农场弹「农场制作成功」）
 		//   farmlistmode = "-1"       L5818  op16 header 自动选模式（必须 mode 1）
@@ -6150,10 +6144,7 @@ namespace TalesLand
 			// never emitted op 0. v31 fills BOTH u64s with now+N days, which is
 			// a live period no matter which of the two the client reads.
 			//
-			//   farmu64=permanent -> +0x48 = 2099-12-31 unix ms（通过期限检查）
-			//                       +0x50 = 农场生成日期（窗口显示用）  (DEFAULT, v49)
-			//   farmu64=created -> both u64 = farm creation stamp  (v37..v48 的默认，
-			//                       会让农场窗口弹「使用期限終了」，已不再是默认)
+			//   farmu64=created -> both u64 = farm creation stamp  (DEFAULT, v37)
 			//   farmu64=now    -> both u64 = now + farmdays, unix ms  (v31 default)
 			//   farmu64=start  -> 2026-01-01 + 2099-12-31 FILETIME (16:59 behaviour)
 			//   farmu64=end    -> both u64 = 2099-12-31 FILETIME   (old experiment)
@@ -6166,46 +6157,13 @@ namespace TalesLand
 			// which is what the retail farm list prints under 【マイファーム】.
 			// If a build ever re-enables the check, set farmu64=now in
 			// friendopt.ini to put the deadline back (no rebuild needed).
-			// FROZEN v49 -- 推翻 v37 的「默认必须是 created」。
-			// v37 的理由是 CheckFarmPeirod=0 时 MyFarmJoin(0x8059CE) 会直接跳过
-			// 期限比较，所以两个 u64 是纯展示字段。这个前提【只对 MyFarmJoin
-			// 成立】；农场窗口那条路 0x85837E 是硬比较，没有开关。实测就是
-			// 一点「Myファームに入る」弹「使用期限が終了したファームには
-			// 接続することができません。」。
-			// 现在改成 +0x48=2099（过检查）、+0x50=生成日（保显示），两者兼得。
-			string u64Mode = FriendOpt("farmu64", "permanent").Trim().ToLowerInvariant();
+			// FROZEN v37 -- 默认必须是 created：CheckFarmPeirod=0 时客户端
+			// 0x8059CE 直接跳过期限比较，两个 u64 就是纯展示字段，
+			// 填生成日期才能让【我的农场】显示农场生成日。
+			string u64Mode = FriendOpt("farmu64", "created").Trim().ToLowerInvariant();
 			ulong periodA;
 			ulong periodB;
-			if (u64Mode == "permanent" || u64Mode == "auto")
-			{
-				// FROZEN v49 -- +0x48 必须是【未来】时间戳，否则农场窗口一点
-				// 「Myファームに入る」就弹 MSG_FARM_EXPIRED_PERIOD
-				// （「使用期限が終了したファームには接続することができません。」）。
-				//
-				// 证据（客户端 0x85837E，农场窗口的进入检查）：
-				//   0085833A  mov ecx,[esi+0x150]   ; farm+0x48 低 32 位
-				//   00858340  mov eax,[esi+0x154]   ; farm+0x48 高 32 位
-				//   00858346  sub ecx,edi           ; - now 低
-				//   00858348  sbb eax,ebx           ; - now 高
-				//   0085834A  test eax,eax
-				//   0085834C  jg  0x8583D7          ; deadline > now -> 放行
-				//   00858358  ... push "MSG_FARM_EXPIRED_PERIOD"
-				// esi 的 farm 结构基址 = esi+0x108（同一函数里 [esi+0x108] 就是
-				// farmUnique，拿来和 [0xCB0DC0+0xA8D8] 比是不是自己的农场），
-				// 所以 [esi+0x150] 正好 = farm+0x48，即线上第一个 U64。
-				//
-				// ★ 这条路径和 MyFarmJoin(0x8059E4) 不一样：它前面【没有】
-				//   CheckFarmPeirod 开关（0x8059CE test ebx,ebx / je 0x805A55），
-				//   是硬比较。所以 v37 把默认改成 created 之后，+0x48 变成
-				//   农场生成时间（比 now 早几分钟），进农场窗口必被拒。
-				//
-				// farmdays=0 时 FarmDeadlineUnixMs() = 4102358400000
-				// （2099-12-31 00:00 UTC 的 unix 毫秒），检查必然通过；
-				// +0x50 仍然填生成日期，农场窗口的日期照旧显示生成日。
-				periodA = FarmDeadlineUnixMs();
-				periodB = FarmCreatedOf(unique);
-			}
-			else if (u64Mode == "start")
+			if (u64Mode == "start")
 			{
 				periodA = FarmPeriodStart;
 				periodB = FarmPeriodEnd;
