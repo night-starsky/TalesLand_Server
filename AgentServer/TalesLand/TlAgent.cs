@@ -510,6 +510,10 @@ namespace TalesLand
 			public int TimeAttackMap;
 			public byte[] PendingSuit;
 			public byte[] UdpBlock;
+			// FROZEN v50 -- 本条连接（= 一次登录）是否已经发过童话书解锁奖励。
+			// 门禁位是客户端进程内存里的东西，进程一退就清零，所以必须每次
+			// 登录重新发一次；用 Session 字段做粒度，而不是按账号落盘。
+			public bool BookRewardSent;
 		}
 
 		private static void Run(NetworkStream stream, string remote, TlDb db)
@@ -2569,21 +2573,36 @@ namespace TalesLand
 					Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
 					CompleteQuestOf(session.AccountId ?? 0, bookQuest);
 
-					// FROZEN v48 -- 任务完成后发「综合奖励」，用奖励类型 800 点亮门禁位。
-					// 原理见 BookFlag() 上方那段反汇编注释。发一次就够，bookstate.ini 记帐。
+					// FROZEN v50 -- 任务完成后发「综合奖励」，用奖励类型 800 点亮门禁位。
+					// 原理见 BookFlag() 上方那段反汇编注释。
+					//
+					// ★★ v50 修正：必须【每次登录都发】，不能一个账号只发一次 ★★
+					//
+					//   v48 用 bookstate.ini 做「每账号一次」的闸门，结果：
+					//   第一次登录点亮 -> 退出 -> 重登又变灰，而且服务端再也不发。
+					//   原因是那个门禁位活在【客户端进程内存】里（单例 0xCB0DC0
+					//   的 +0xAA18），进程一退就清零，服务端侧没有任何东西能持久化它。
+					//
+					//   所以正确的粒度是「每条连接一次」：Session 对象是 Run() 里
+					//   每 accept 一个连接就 new 一个，天然等价于「每次登录一次」。
+					//   343 大约每 20 秒会被问一次，靠这个 flag 只发第一次。
+					//
+					//   顺带解释「v48 时删 bookstate.ini 也没用」的原因：那份实现
+					//   把已发放账号放在进程内静态集合里，只在启动时读一次文件；
+					//   运行中删文件对内存无效，而且每次发放还会把文件重新写回。
+					//   v50 已经把那套代码整段删掉，不再读写 bookstate.ini，
+					//   文件留着也没影响，可以直接删。
 					uint bookFlag = BookFlag();
-					if (bookFlag != 0)
+					if (bookFlag != 0 && !session.BookRewardSent)
 					{
+						session.BookRewardSent = true;
 						int acct = session.AccountId ?? 0;
-						if (BookGrantOnce(acct))
-						{
-							byte[] rewardBody = IntegratedRewardBody(0u, 0x320, unchecked((int)bookFlag));
-							Send(stream, link, new TlWriter((int)TlAgentPacket.INEGRATED_REWARD_GIVE_REWARD_OK)
-								.Bytes(rewardBody).Payload());
-							TlLog.Info("talesbook unlock reward sent flag=0x" + bookFlag.ToString("X")
-								+ " account=" + acct
-								+ " body=" + BitConverter.ToString(rewardBody).Replace("-", ""));
-						}
+						byte[] rewardBody = IntegratedRewardBody(0u, 0x320, unchecked((int)bookFlag));
+						Send(stream, link, new TlWriter((int)TlAgentPacket.INEGRATED_REWARD_GIVE_REWARD_OK)
+							.Bytes(rewardBody).Payload());
+						TlLog.Info("talesbook unlock reward sent flag=0x" + bookFlag.ToString("X")
+							+ " account=" + acct
+							+ " body=" + BitConverter.ToString(rewardBody).Replace("-", ""));
 					}
 					TlLog.Info("quest book auto accept+complete " + bookQuest);
 				}
@@ -4993,117 +5012,16 @@ namespace TalesLand
 		//   也就是说：官方本来就是「任务/活动发奖励 -> 奖励类型 800 -> 解锁功能位」。
 		//   服务端把这条补齐，图标就由游戏自己的逻辑点亮，不改 exe、不改 pkg。
 		//
-		// ★ 为什么只发一次：
+		// ★ 为什么【每次登录】都要发一次：
 		//   512 除了置位，还会把奖励列表交给 UI 弹「获得奖励」窗
 		//   （0x95FB74 call [edx+0x5E4]，参数 = sourceId + vector<RewardInfo>）。
-		//   343 每次换图都可能重问，所以用 bookstate.ini 记帐，一个账号只发一次。
+		//   但门禁位本身活在客户端进程内存里（单例 0xCB0DC0 的 +0xAA18），
+		//   客户端一退就清零，服务端没有任何东西能持久化它。
+		//   所以粒度是「每条连接一次」（Session.BookRewardSent），
+		//   而不是 v48 那种「每个账号一次」—— 后者会导致重登后图标又变灰。
 		//
 		// ★ 关掉：friendopt.ini 里 bookflag=off（或 =0），回到 v47 行为。
 		// ==================================================================
-		private static readonly HashSet<int> BookGranted = new HashSet<int>();
-		private static readonly object BookStateLock = new object();
-		private static bool _bookStateLoaded;
-		private static string _bookStatePath;
-
-		private static string BookStatePath
-		{
-			get
-			{
-				if (_bookStatePath == null)
-				{
-					_bookStatePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bookstate.ini");
-				}
-				return _bookStatePath;
-			}
-		}
-
-		private static void EnsureBookState()
-		{
-			if (_bookStateLoaded)
-			{
-				return;
-			}
-			lock (BookStateLock)
-			{
-				if (_bookStateLoaded)
-				{
-					return;
-				}
-				_bookStateLoaded = true;
-				try
-				{
-					string path = BookStatePath;
-					if (!File.Exists(path))
-					{
-						return;
-					}
-					foreach (string raw in File.ReadAllLines(path))
-					{
-						string line = raw.Trim();
-						if (line.Length == 0 || line[0] == '#' || line[0] == ';')
-						{
-							continue;
-						}
-						int eq = line.IndexOf('=');
-						if (eq <= 0)
-						{
-							continue;
-						}
-						int userNum;
-						if (!int.TryParse(line.Substring(0, eq).Trim(), out userNum) || userNum <= 0)
-						{
-							continue;
-						}
-						BookGranted.Add(userNum);
-					}
-					TlLog.Info("book state loaded " + BookGranted.Count + " account(s)");
-				}
-				catch (Exception ex)
-				{
-					TlLog.Info("book state load failed: " + ex.Message);
-				}
-			}
-		}
-
-		private static void SaveBookState()
-		{
-			try
-			{
-				List<string> lines = new List<string>();
-				lines.Add("# 已发放过童话书解锁奖励的账号，每行 userNum=flag  (由 v48 自动写入)");
-				List<int> ids = new List<int>(BookGranted);
-				ids.Sort();
-				foreach (int id in ids)
-				{
-					lines.Add(id + "=1");
-				}
-				File.WriteAllLines(BookStatePath, lines.ToArray());
-			}
-			catch (Exception ex)
-			{
-				TlLog.Info("book state save failed: " + ex.Message);
-			}
-		}
-
-		/// <summary>第一次给这个账号发解锁奖励时返回 true，之后一律 false。</summary>
-		private static bool BookGrantOnce(int userNum)
-		{
-			if (userNum <= 0)
-			{
-				return false;
-			}
-			EnsureBookState();
-			lock (BookStateLock)
-			{
-				if (!BookGranted.Add(userNum))
-				{
-					return false;
-				}
-				SaveBookState();
-				return true;
-			}
-		}
-
 		// friendopt.ini: bookflag = 要 OR 进门禁字节的位掩码。
 		//   0x20 / 32 = 默认（反汇编出来的童话书位）
 		//   off / none / 0 / 空 = 不发 512，回到 v47 行为
