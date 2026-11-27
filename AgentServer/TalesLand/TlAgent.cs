@@ -3451,15 +3451,71 @@ namespace TalesLand
 				//
 				// friendopt.ini: farmwarehouse=1 (default) send op 27 with the
 				// items this farm has; 0 = old empty behaviour.
+				//
+				// ============================================================
+				// ★★★ v68 -- 倉庫全空的**真正根因**，客户端字节码级证据 ★★★
+				//
+				// 三个槽的真实身份（虚表 .rdata 0xB1D6E0 逐项确认）：
+				//   +0x674 = 0x59F3A0  onRecvFarmGetFarmItemListBegin   ← op26
+				//   +0x678 = 0x59F3C0  onRecvFarmGetFarmItemListOK      ← op27
+				//   +0x67C = 0x59F3F0  onRecvFarmGetFarmItemListAll     ← op28(A==0)
+				//   +0x680 = 0x59F430  onRecvFarmGetFarmItemListFailed  ← op28(A!=0)
+				//   +0x684 = 0x59F440  行合并 + 0x7FD5A0 刷新           ← op30
+				// 之前把 +0x674 当成「空壳 BEGIN」，其实它是真正的 BEGIN。
+				//
+				// op26 -> 0x59F3A0 -> 0x760890 = clear()：
+				//     [map+8] = 0     ; size 归零
+				//     [map+0xC] = 0   ; ★ ready 归零
+				// op27 -> 0x59F3C0 -> 0x763C80(0xC78734) + 0x762AA0：
+				//     std::map<u64, 48B> 合并，键 = 行 +0x00/+0x04，size 变 N。
+				// op28 -> 0x95124D 只读两个 u32：
+				//     read U32 A
+				//     if (A == 0) { read U32 B; call [vtable+0x67C](&B); }
+				//     else        { read U32;   call [vtable+0x680](&u32); }
+				// 而 0x59F3F0 -> 0x75F1C0 的全部内容就是：
+				//     mov edx,[esp+4]      ; &B
+				//     mov eax,[ecx+8]      ; map->size
+				//     cmp eax,[edx]        ; size == B ?
+				//     jne  ret
+				//     mov byte [ecx+0xC],1 ; ★ 只有相等才置 ready
+				//
+				// 而**所有**取行函数一进门就检查这个 ready 字节：
+				//   0x760720(map, u64 id) -> 返回行 +0x08 (ItemDescNum)，找不到 0
+				//   0x760810(map, u64 id) -> 返回行 +0x18 (i64 到期)，找不到 0
+				//     mov al,[esi+0xC] / test al,al / jne ok / xor eax,eax / ret
+				//
+				// 结论：op28 的第二个 u32 必须**等于客户端 map 里已累计的行数**。
+				// 我们一直发 U32(0).U32(0)，B=0，而 map 里已经有 N 行，
+				// N != 0 -> ready 永远是 0 -> 倉庫列表一格不画、农场地表一件不显示。
+				// 这同时解释了为什么 op27 和 op30 两条完全不同的路都「全空」：
+				// 它们读的是同一个 ready 闸门。
+				// ============================================================
 				int whFarm = ResolveFarmId(0, session);
 				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_BEGIN, new byte[0]));
+				int sentRows = 0;
 				if (FriendOpt("farmwarehouse", "1") != "0")
 				{
 					List<int> owned = FarmItemsOf(whFarm);
-					Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_OK, FarmItemListBody(owned)));
-					TlLog.Info("farm warehouse farm=" + whFarm + " rows=" + owned.Count);
+					Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_OK, FarmItemListBody(owned, out sentRows)));
+					TlLog.Info("farm warehouse farm=" + whFarm + " rows=" + owned.Count + " sent=" + sentRows);
 				}
-				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_ALL, TlWriter.Bare(12).U32(0).U32(0).Payload()));
+				// v68 -- 声明行数。默认 = 真实写出的行数；开关只用于对照实验。
+				//   farmitemcount=real    （默认）B = sentRows
+				//   farmitemcount=0        B = 0，复现 v67 的「全空」症状
+				//   farmitemcount=minus1   B = sentRows-1，验证 ready 闸门的严格性
+				int declared = sentRows;
+				string cntMode = FriendOpt("farmitemcount", "real").Trim().ToLowerInvariant();
+				if (cntMode == "0")
+				{
+					declared = 0;
+				}
+				else if (cntMode == "minus1")
+				{
+					declared = sentRows > 0 ? sentRows - 1 : 0;
+				}
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_ITEM_LIST_ALL, TlWriter.Bare(12).U32(0).U32(declared).Payload()));
+				TlLog.Info("farm item list all declared=" + declared + " mode=" + cntMode
+					+ " (client sets map.ready only when map.size == " + declared + ")");
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_ITEM_ATTR_LIST_REQ)
@@ -5621,6 +5677,16 @@ namespace TalesLand
 		/// </summary>
 		private static byte[] FarmItemListBody(List<int> ids)
 		{
+			int rows;
+			return FarmItemListBody(ids, out rows);
+		}
+
+		/// <summary>
+		/// v68 -- 额外回吐**实际写出去的行数**。这个数字必须原样交给 op28，
+		/// 否则整份列表在客户端里查不出来（见 op25 处理器的长注释）。
+		/// </summary>
+		private static byte[] FarmItemListBody(List<int> ids, out int rows)
+		{
 			// 客户端 op27 解析点 0x951110：
 			//   read U32 count -> [esp+0x10]
 			//   loop: 0x75f190 默认构造行对象（esp+0x19C）
@@ -5753,6 +5819,7 @@ namespace TalesLand
 				}
 			}
 			byte[] body = w.Payload();
+			rows = n;
 			if (n > 0 && FarmDiag())
 			{
 				TlLog.Info("farm item list row variant=" + variant + " cell=" + cell
