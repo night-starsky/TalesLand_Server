@@ -5522,7 +5522,20 @@ namespace TalesLand
 				List<int> v;
 				if (FarmItems.TryGetValue(farmId, out v) && v != null)
 				{
-					return new List<int>(v);
+					// v63 -- 只回正数。实测日志里出现过一整行全 0 的 48 字节记录
+					// （farm item list row ... hex=02-00-00-00 <1616> <00 x48>），
+					// 那是历史数据里混进了一个 0 号 itemDescNum。客户端拿到
+					// itemDesc=0 的行会去查表，查不到就把整份列表丢掉 ——
+					// 表现就是「倉庫格子全空、但服务端说 rows=2」。
+					List<int> clean = new List<int>(v.Count);
+					for (int i = 0; i < v.Count; i++)
+					{
+						if (v[i] > 0)
+						{
+							clean.Add(v[i]);
+						}
+					}
+					return clean;
 				}
 			}
 			return new List<int>();
@@ -5560,6 +5573,17 @@ namespace TalesLand
 			//   c        seq, id, id, 1, 0,  0 x7    <- 把 +0x00 当序号、+0x10 当 0
 			int n = ids == null ? 0 : ids.Count;
 			string variant = FriendOpt("farmitemrow", "a").Trim().ToLowerInvariant();
+			// v63 -- 0 号 itemDescNum 一律不写（见 FarmItemsOf 的注释）。
+			List<int> valid = new List<int>(n);
+			for (int k = 0; k < n; k++)
+			{
+				if (ids[k] > 0)
+				{
+					valid.Add(ids[k]);
+				}
+			}
+			ids = valid;
+			n = ids.Count;
 			TlWriter w = TlWriter.Bare(4 + n * 48);
 			w.U32(n);
 			for (int i = 0; i < n; i++)
