@@ -18,6 +18,18 @@ namespace TalesLand
 	}
 
 	/// <summary>
+	/// v69 -- 一条「已完成任务」记录，供 344(GET_QUEST_INFO_EX_OK) 回包使用。
+	/// QuestType 来自 essennewquest.fdQuestType（1=通常, 8=司書のガイド, 9=錬金術 …），
+	/// 客户端按这个字段决定任务归到哪一类书页。
+	/// </summary>
+	public sealed class TlQuestRow
+	{
+		public int QuestNum;
+		public int QuestType;
+		public int CompleteUnix;
+	}
+
+	/// <summary>
 	/// One row of tbluserfarm (v58). Mirrors farmstate.ini's
 	/// id=name|public|talking|max|created plus the columns the retail farm
 	/// tables carried (owner, notice, password, map type).
@@ -889,6 +901,87 @@ namespace TalesLand
 				}
 			}
 			return ids;
+		}
+
+		// ==================================================================
+		// v69 -- 已完成任务明细（带类型），344 回包真正要用的那份。
+		//
+		// v68 及以前 QuestInfoBody 只硬编码发 1 行（任务 100），所以客户端
+		// 眼里「除 100 以外一个任务都没做过」——重登后一次性任务照样能接、
+		// 能再完成一次。库里其实早就记着了（tbluserquest.fdState=1），
+		// 只是从来没发出去过。
+		//
+		// LEFT JOIN essennewquest 取 fdQuestType；配置表里查不到的号
+		// （玩家自己加的任务）按 1（通常）处理，总比整行丢掉好。
+		// ==================================================================
+		public List<TlQuestRow> CompletedQuestRows(int userNum)
+		{
+			List<TlQuestRow> rows = new List<TlQuestRow>();
+			if (userNum <= 0)
+			{
+				return rows;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT q.fdQuestNum, IFNULL(e.fdQuestType,1), " +
+				"IFNULL(UNIX_TIMESTAMP(q.fdCompleteDateTime),0) " +
+				"FROM tbluserquest q LEFT JOIN essennewquest e ON e.fdQuestNum=q.fdQuestNum " +
+				"WHERE q.fdUserNum=@u AND q.fdState>=1 ORDER BY q.fdQuestNum", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				using (MySqlDataReader rd = cmd.ExecuteReader())
+				{
+					while (rd.Read())
+					{
+						rows.Add(new TlQuestRow
+						{
+							QuestNum = Convert.ToInt32(rd.GetValue(0)),
+							QuestType = Convert.ToInt32(rd.GetValue(1)),
+							CompleteUnix = Convert.ToInt32(rd.GetValue(2))
+						});
+					}
+				}
+			}
+			return rows;
+		}
+
+		// ==================================================================
+		// v69 -- 「角色本体」表：itemDescNum -> fdCharacter。
+		//
+		// tblavataritemdesc 里 fdItemCategory = 1001 的才是角色本体，
+		// 其余（2001 发型 / 2002 上衣 / 2003 裤子 / 2004 鞋 / 90001 套装 …）
+		// 都是挂在某个 fdCharacter 名下的服装部件。
+		//
+		// ★ 为什么必须按这张表判断，不能按 fdCharacter 范围判断：
+		//   「我的房间 → キャラクター」列表以前写成
+		//       it.FdCharacter >= 201 && it.FdCharacter <= 205
+		//   只覆盖韩版那 5 个角色。日版主线角色的 fdCharacter 是 1..15：
+		//       1 駿(シュン) 2 ミンミン 3 リナ 4 大吾 5 DnD 6 ナルシス
+		//       7 マキ 8 ラフ 9 ナツミ 10 カイ
+		//       11 ユキ 12 クロ 13 アベル 14 ハル 15 ヴェラ
+		//   所以买完 ヴェラ/ハル/アベル/クロ/ユキ 一个都不显示，
+		//   连开号自带的光光(駿, fdCharacter=1) 也消失。
+		// ==================================================================
+		public Dictionary<int, int> CharacterBodies()
+		{
+			Dictionary<int, int> map = new Dictionary<int, int>();
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT fdItemNum, fdCharacter FROM tblavataritemdesc " +
+				"WHERE fdItemCategory=1001 AND fdCharacter>0", c))
+			using (MySqlDataReader rd = cmd.ExecuteReader())
+			{
+				while (rd.Read())
+				{
+					int item = rd.GetInt32(0);
+					int ch = rd.GetInt32(1);
+					if (item > 0 && ch > 0 && !map.ContainsKey(item))
+					{
+						map.Add(item, ch);
+					}
+				}
+			}
+			return map;
 		}
 
 		// 记一条完成。返回 true = 这次是新插入（之前没记过）。

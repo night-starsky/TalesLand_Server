@@ -3643,6 +3643,39 @@ namespace TalesLand
 			TlLog.Info("unhandled farm opcode " + farmOp + " bytes=" + reader.Remaining + " hex=" + Hex(reader));
 		}
 
+		// ==================================================================
+		// v69 -- 角色本体表缓存（itemDescNum -> fdCharacter）。
+		//
+		// 「我的房间 → キャラクター」以前按 fdCharacter 201..205 硬编码过滤，
+		// 只认韩版 5 个角色；日版主线的 fdCharacter 是 1..15，于是
+		// ヴェラ(15)/ハル(14)/アベル(13)/クロ(12)/ユキ(11) 买完不显示，
+		// 连开号自带的光光(駿, fdCharacter=1) 也一起消失。
+		//
+		// 正确判据是「这个 itemDescNum 在 tblavataritemdesc 里是不是
+		// fdItemCategory=1001」，即角色本体（服装部件的 category 是 2001..2004）。
+		// 见 TlDb.CharacterBodies 上方注释。
+		// ==================================================================
+		private static Dictionary<int, int> _characterBodies;
+		private static readonly object CharacterBodiesLock = new object();
+
+		private static void EnsureCharacterBodies()
+		{
+			if (_characterBodies != null || Database == null)
+			{
+				return;
+			}
+			lock (CharacterBodiesLock)
+			{
+				if (_characterBodies != null)
+				{
+					return;
+				}
+				Dictionary<int, int> map = Database.CharacterBodies();
+				_characterBodies = map;
+				TlLog.Info("character bodies rows=" + map.Count);
+			}
+		}
+
 		private static void HandleMyRoom(NetworkStream stream, TlLink link, TlDb db, Session session, string remote, TlReader reader)
 		{
 			int kind = reader.Remaining > 0 ? reader.U8() : -1;
@@ -3668,6 +3701,7 @@ namespace TalesLand
 				// this list straight into the model loader, a slot number there
 				// is garbage.
 				string charMode = FriendOpt("charlist", "all");
+				EnsureCharacterBodies();
 				List<int> nums = new List<int>();
 				if (charMode == "model")
 				{
@@ -3676,35 +3710,45 @@ namespace TalesLand
 						nums.Add(me.ModelId);
 					}
 				}
-				else
+				else if (me != null)
 				{
-					if (me != null && me.BaseModelId > 0)
+					if (charMode == "base")
 					{
-						nums.Add(me.BaseModelId);
-					}
-					if (me != null && charMode != "base")
-					{
-						// The extra entries below are fdCharacter ids of character
-						// ITEMS (201..205), not necessarily usable model ids.
-						List<int> period = new List<int>();
-						foreach (TlItem it in me.Items)
+						if (me.BaseModelId > 0)
 						{
-							if (it.FdCharacter >= 201 && it.FdCharacter <= 205 && !period.Contains(it.FdCharacter))
+							nums.Add(me.BaseModelId);
+						}
+					}
+					else
+					{
+						// v69 -- 按「角色本体」判定，不再按 fdCharacter 范围。
+						// 之前这里写的是 it.FdCharacter 在 201..205 才收，
+						// 于是 fdCharacter 1..15 的日版角色全被吞掉：
+						//   光光(駿)=1、ユキ=11、クロ=12、アベル=13、ハル=14、ヴェラ=15
+						// 而库里这 6 个角色明明都有本体记录。
+						// 判据换成「itemDescNum 是不是 tblavataritemdesc 里
+						// fdItemCategory=1001 的条目」，服装部件(2001..2004)自然被排除。
+						// 按 ItemNum 升序保证每次登录顺序一致。
+						List<TlItem> owned = new List<TlItem>(me.Items);
+						owned.Sort(delegate(TlItem a, TlItem b) { return a.ItemNum.CompareTo(b.ItemNum); });
+						foreach (TlItem it in owned)
+						{
+							int ch;
+							if (_characterBodies != null && _characterBodies.TryGetValue(it.ItemNum, out ch)
+								&& ch > 0 && !nums.Contains(ch))
 							{
-								period.Add(it.FdCharacter);
+								nums.Add(ch);
 							}
 						}
-						period.Sort();
-						foreach (int id in period)
+						// 兜底：一个本体记录都没有的账号，至少把当前模型发出去，
+						// 免得列表彻底空白、连「装着」按钮都点不了。
+						if (nums.Count == 0 && me.BaseModelId > 0)
 						{
-							if (!nums.Contains(id))
-							{
-								nums.Add(id);
-							}
+							nums.Add(me.BaseModelId);
 						}
 					}
 				}
-				TlWriter body = TlWriter.Bare(16).U8(nums.Count);
+				TlWriter body = TlWriter.Bare(2 + nums.Count * 2).U8(nums.Count);
 				foreach (int n in nums)
 				{
 					body.U16(n);
@@ -5325,18 +5369,75 @@ namespace TalesLand
 		//   tbluserquest，由 CompleteQuestOf 写、CompletedQuestsOf 读；
 		//   371/380 的「首次弹窗」闸门用的就是 DB 里那条记录。
 		// ==================================================================
+		// ==================================================================
+		// v69 -- 344(GET_QUEST_INFO_EX_OK) 真正回「这个账号做完过哪些任务」。
+		//
+		// v68 及以前这里硬编码只有 1 行（任务 100），注释里写着
+		// 「QuestInfoBody 只发固定一条」。后果就是用户实测到的：
+		//   一次性任务接过、做完过，重新登录照样能再接下来、再完成一次。
+		//   因为客户端从 344 里只看到「100 完成了」，其它任务在它眼里
+		//   全是「从没做过」。
+		//
+		// 而库里其实一直是记着的（tbluserquest.fdState=1 = 已完成，
+		// 见 TlDb.EnsureQuestSchema 的注释），只是从来没发出去过。
+		// 这里改成读全量，一条 24 字节：
+		//   +0x00 u32 questNum
+		//   +0x04 u32 questType   essennewquest.fdQuestType
+		//                         1=通常 8=司書のガイド 9=錬金術 …
+		//   +0x08 u32 0
+		//   +0x0C u32 2           state，2 = 已完成（沿用 v46 起就在用的值）
+		//   +0x10 u32 0
+		//   +0x14 u32 0
+		//
+		// 任务 100 仍然强制包含：童话书那条链路依赖它在列表里。
+		// ==================================================================
 		private static byte[] QuestInfoBody(Session session)
 		{
-			TlWriter w = TlWriter.Bare(8 + 24);
-			w.U32(1);
-			w.U32((uint)BookQuestNum); // +0x00 questNum   (identity)
-			w.U32(1);                  // +0x04 questType  (1 = 通常, quest 100 is type 1)
-			w.U32(0);                  // +0x08
-			w.U32(2);                  // +0x0C state      (identity; 2 = completed)
-			w.U32(0);                  // +0x10
-			w.U32(0);                  // +0x14
-			TlLog.Info("quest info -> 1 row(s) fixed [" + BookQuestNum + "]"
-				+ " completed=" + (CompletedQuestsOf(session.AccountId ?? 0).Contains(BookQuestNum) ? "yes" : "no"));
+			int userNum = session.AccountId ?? 0;
+			List<TlQuestRow> rows = new List<TlQuestRow>();
+			EnsureQuestState();
+			if (Database != null && userNum > 0)
+			{
+				try
+				{
+					rows = Database.CompletedQuestRows(userNum);
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("quest rows read failed: " + ex.Message);
+					rows = new List<TlQuestRow>();
+				}
+			}
+			bool hasBook = false;
+			for (int i = 0; i < rows.Count; i++)
+			{
+				if (rows[i].QuestNum == BookQuestNum)
+				{
+					hasBook = true;
+					break;
+				}
+			}
+			if (BookQuestNum > 0 && !hasBook)
+			{
+				rows.Add(new TlQuestRow { QuestNum = BookQuestNum, QuestType = 1, CompleteUnix = 0 });
+				rows.Sort(delegate(TlQuestRow a, TlQuestRow b) { return a.QuestNum.CompareTo(b.QuestNum); });
+			}
+			TlWriter w = TlWriter.Bare(4 + rows.Count * 24);
+			w.U32((uint)rows.Count);
+			List<string> shown = new List<string>(rows.Count);
+			for (int i = 0; i < rows.Count; i++)
+			{
+				TlQuestRow r = rows[i];
+				w.U32((uint)r.QuestNum);                              // +0x00
+				w.U32((uint)(r.QuestType > 0 ? r.QuestType : 1));      // +0x04
+				w.U32(0);                                             // +0x08
+				w.U32(2);                                             // +0x0C state=completed
+				w.U32(0);                                             // +0x10
+				w.U32(0);                                             // +0x14
+				shown.Add(r.QuestNum + ":t" + (r.QuestType > 0 ? r.QuestType : 1));
+			}
+			TlLog.Info("quest info -> " + rows.Count + " row(s) completed ["
+				+ string.Join(",", shown.ToArray()) + "]");
 			return w.Payload();
 		}
 
