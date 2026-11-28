@@ -30,6 +30,20 @@ namespace TalesLand
 	}
 
 	/// <summary>
+	/// v70 -- 一条「任务状态」记录，供 362(GET_NEW_QUEST_STATE_OK) 回包使用。
+	///
+	/// 跟 TlQuestRow 的区别：TlQuestRow 只装 fdState>=1 的（已完成，画书页用），
+	/// 这里连 fdState=0（已接取、進行中）一起装 —— 客户端判断「这个任务还要不要
+	/// 摆给我接」看的就是这份，漏掉 0 就等于「接过但没做完的任务也当没接过」。
+	/// </summary>
+	public sealed class TlQuestState
+	{
+		public int QuestNum;
+		public int QuestType;
+		public int State;
+	}
+
+	/// <summary>
 	/// One row of tbluserfarm (v58). Mirrors farmstate.ini's
 	/// id=name|public|talking|max|created plus the columns the retail farm
 	/// tables carried (owner, notice, password, map type).
@@ -946,6 +960,114 @@ namespace TalesLand
 		}
 
 		// ==================================================================
+		// v70 -- 任务状态全量（0=已接取 / 1=已完成），361 -> 362 用。
+		//
+		// ★ 为什么必须有这个：
+		//   客户端登录后只问一次 361(GET_NEW_QUEST_STATE_REQ)，拿到的列表
+		//   决定「这个任务我接过/做过没有」。v69 及以前恒回 U32(0)，
+		//   于是客户端眼里所有任务都是全新的 —— 一次性任务重登后照样能接、
+		//   能再完成一次，根因就在这里。
+		//
+		// ★ 为什么不是 344：
+		//   抓包实证 14:12:05 的 344 第 1 条就是 quest1/state2（已完成），
+		//   14:13:09 客户端又把任务 1 摆出来并接了。344 只用来画书页，
+		//   客户端不用它判断要不要给任务。
+		// ==================================================================
+		public List<TlQuestState> QuestStates(int userNum)
+		{
+			List<TlQuestState> rows = new List<TlQuestState>();
+			if (userNum <= 0)
+			{
+				return rows;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT q.fdQuestNum, IFNULL(e.fdQuestType,1), q.fdState " +
+				"FROM tbluserquest q LEFT JOIN essennewquest e ON e.fdQuestNum=q.fdQuestNum " +
+				"WHERE q.fdUserNum=@u ORDER BY q.fdQuestNum", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				using (MySqlDataReader rd = cmd.ExecuteReader())
+				{
+					while (rd.Read())
+					{
+						rows.Add(new TlQuestState
+						{
+							QuestNum = Convert.ToInt32(rd.GetValue(0)),
+							QuestType = Convert.ToInt32(rd.GetValue(1)),
+							State = Convert.ToInt32(rd.GetValue(2))
+						});
+					}
+				}
+			}
+			return rows;
+		}
+
+		// 全部任务号（essennewquest）。只给 v70 的 362 格式探针用：
+		// queststate=test 会把「所有任务」都报成已完成，用来判断客户端到底
+		// 有没有真的按 362 的条目建状态 —— 如果 NPC 还是照常给任务，
+		// 说明条目格式不对，跟任务数据无关。
+		public List<int> AllQuestNums()
+		{
+			List<int> ids = new List<int>();
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand("SELECT fdQuestNum FROM essennewquest ORDER BY fdQuestNum", c))
+			using (MySqlDataReader rd = cmd.ExecuteReader())
+			{
+				while (rd.Read())
+				{
+					ids.Add(Convert.ToInt32(rd.GetValue(0)));
+				}
+			}
+			return ids;
+		}
+
+		// 这个任务在该账号下有没有记录（0=進行中, 1=已完成, -1=没有）。
+		// v70 的「拒绝重复接取」用它判断要不要回 372。
+		public int QuestStateOf(int userNum, int questNum)
+		{
+			if (userNum <= 0 || questNum <= 0)
+			{
+				return -1;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT fdState FROM tbluserquest WHERE fdUserNum=@u AND fdQuestNum=@q", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				cmd.Parameters.AddWithValue("@q", questNum);
+				object v = cmd.ExecuteScalar();
+				return v == null || v == DBNull.Value ? -1 : Convert.ToInt32(v);
+			}
+		}
+
+		// 接取任务时落库。state: 0=進行中, 1=已完成。
+		//
+		// ON DUPLICATE KEY UPDATE 用 GREATEST 而不是直接覆盖：
+		// 已经完成过的任务（fdState=1）不会因为客户端又发一次 370 被降回 0，
+		// 否则「重登 -> 再点一次 -> 变成進行中 -> 又能完成一次」照样能刷。
+		//
+		// 返回 true 表示这次确实写了库（新插入 1 行，或把 0 提升到 1）。
+		public bool AcceptQuest(int userNum, int questNum, int state)
+		{
+			if (userNum <= 0 || questNum <= 0)
+			{
+				return false;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"INSERT INTO tbluserquest (fdUserNum, fdQuestNum, fdState, fdCompleteDateTime) " +
+				"VALUES (@u, @q, @s, NOW()) " +
+				"ON DUPLICATE KEY UPDATE fdState=GREATEST(fdState, @s)", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				cmd.Parameters.AddWithValue("@q", questNum);
+				cmd.Parameters.AddWithValue("@s", state);
+				return cmd.ExecuteNonQuery() > 0;
+			}
+		}
+
+		// ==================================================================
 		// v69 -- 「角色本体」表：itemDescNum -> fdCharacter。
 		//
 		// tblavataritemdesc 里 fdItemCategory = 1001 的才是角色本体，
@@ -1837,6 +1959,41 @@ namespace TalesLand
 				cmd.Parameters.AddWithValue("@n", itemNum);
 				cmd.Parameters.AddWithValue("@c", left);
 				cmd.ExecuteNonQuery();
+			}
+		}
+
+		/// <summary>
+		/// v71 -- 任务奖励物品入库。
+		/// 客户端在「接取/完成」的瞬间自己在本地把奖励道具加进背包，
+		/// 然后发 op 260(UNK_260) 问服务端要这条道具的记录（261），
+		/// 以前这里只回 261 不落库，于是重登后奖励全丢（用户实测：
+		/// 我的房间里任务给的东西不见了）。这里按「一次 260 = 得到 1 个」
+		/// 落库，跟客户端本地加的数量一致。
+		/// </summary>
+		public bool GrantItem(int userNum, int itemNum, int character, int days)
+		{
+			if (userNum <= 0 || itemNum <= 0)
+			{
+				return false;
+			}
+			if (days <= 0)
+			{
+				days = 36500;
+			}
+			using (MySqlConnection c = Open())
+			using (MySqlTransaction tx = c.BeginTransaction())
+			{
+				try
+				{
+					StoreOwned(c, tx, userNum, itemNum, character, days);
+					tx.Commit();
+					return true;
+				}
+				catch
+				{
+					tx.Rollback();
+					throw;
+				}
 			}
 		}
 

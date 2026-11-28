@@ -544,12 +544,24 @@ namespace TalesLand
 			// 门禁位是客户端进程内存里的东西，进程一退就清零，所以必须每次
 			// 登录重新发一次；用 Session 字段做粒度，而不是按账号落盘。
 			public bool BookRewardSent;
+			// v71 -- 本条连接的建立时间（UTC）。登录瞬间客户端会自动重发 370
+			// （司書のガイド链 1/5），这时候回 371 FAILED 会弹一条提示，
+			// 所以 questrefusegrace 秒内改成「回 372 OK + 补一条 362」。
+			public DateTime OpenedAtUtc;
+			// v72 -- 本条连接是否已经推过 374 状态批次。
+			// 344 大约每 20 秒被客户端问一次，374 只能补一次，
+			// 反复推会把任务管理器刷新得一卡一卡的。
+			public bool QuestState374Sent;
+			// v73 -- 本条连接里已经被「登录自动开始」复位过的任务号。
+			// 只复位一次：玩家真的点「接取」时第二次 370 要正常落库。
+			public HashSet<int> AutoResumeReset;
 		}
 
 		private static void Run(NetworkStream stream, string remote, TlDb db)
 		{
 			TlLink link = new TlLink();
 			Session session = new Session();
+			session.OpenedAtUtc = DateTime.UtcNow;
 			Live live = new Live { Stream = stream, Link = link, Session = session };
 			lock (SendLock)
 			{
@@ -2108,9 +2120,44 @@ namespace TalesLand
 				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_200).U16(0).Payload());
 				return;
 			}
-			if (op == (int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_REQ)
+			if (op == (int)TlAgentPacket.GET_NEW_QUEST_STATE_REQ)
 			{
-				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_OK).U32(0).Payload());
+				// v70 -- 以前这个 opcode 落在下面的 EmptyU32Lists 里，恒回 U32(0)，
+				// 等于告诉客户端「你没有任何任务状态」。客户端据此认为所有任务
+				// 都是全新的，一次性任务重登后就能再接、再完成一次。
+				// 现在按 tbluserquest 回真列表，格式由 friendopt.ini 的
+				// queststate 决定（v1/v2/v3/off），详见 QuestStateBody 上方注释。
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_STATE_OK)
+					.Bytes(QuestStateBody(session)).Payload());
+				// ★ v72 -- 362 之后必须补 374。362 的批量应用函数 0x5CB530 会先
+				//   map.find(manager+4) 查前置记录，登录瞬间那张表是空的，整份
+				//   列表会被一条条跳过（"No NewQuest!!!"）。374 单条推送走
+				//   0x5C6C00 的 find-or-insert，不需要前置记录，能真正建表。
+				//   没有这一步，NPC 头上那个「!」永远不会消失。
+				List<byte[]> sync = QuestStateSyncPackets(session);
+				for (int i = 0; i < sync.Count; i++)
+				{
+					Send(stream, link, sync[i]);
+				}
+				// ★ v74 -- 374 建完状态之后，再补「進行中」任务的条件进度。
+				//   顺序同样不能反：366 会查 manager+0x54[questNum]，
+				//   状态没建出来时它什么都不做。
+				List<byte[]> prog361 = QuestProgressAtLogin(session);
+				for (int i = 0; i < prog361.Count; i++)
+				{
+					Send(stream, link, prog361[i]);
+				}
+				return;
+			}
+			// ★ v74 -- 364 在客户端是 recv 侧
+			//   "onRecvGetNewQuestAccumulablePointOK Size=[%d]"（整表下发）。
+			//   正常客户端不会主动发 364，这里只是防御性兜底：真收到了就回
+			//   一个「0 条」的 364（等价于「没有任何条件进度」），
+			//   不要去动客户端已有的进度表（364 会先清空再重填）。
+			if (op == (int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_OK)
+			{
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_OK)
+					.U32(0).Payload());
 				return;
 			}
 			if (op == (int)TlAgentPacket.MY_FARM_COLLECTION_LIST_REQ)
@@ -2211,9 +2258,235 @@ namespace TalesLand
 			}
 			if (op == (int)TlAgentPacket.START_NEW_QUEST_REQ)
 			{
+				// v70 -- 这个 handler 以前是空壳：读个 u32 就回 371，什么都不记。
+				// 后果就是「接过的任务、做过的任务」在服务端没有任何痕迹，
+				// 客户端一重登，361/362 拿回空列表，所有任务又变回可接。
+				//
+				// 370 的真实载荷（抓包实测 20 字节）：
+				//   +0x00 u32 questNum      1 / 115  ← essennewquest.fdQuestNum
+				//   +0x04 u32 0
+				//   +0x08 u32 1             条件个数
+				//   +0x0C u32 106 / 338     条件号
+				//   +0x10 u32 53 / 63       条件计数
+				// 以前只读第一个 u32（这个是对的），后面三个纯粹丢掉了。
 				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
-				TlLog.Info("start quest " + quest);
-				Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32(quest).Payload());
+				int condNum = 0;
+				int condCount = 0;
+				if (reader.Remaining >= 8)
+				{
+					reader.U32();
+					condNum = (int)reader.U32();
+					condCount = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				}
+
+				// questaccept=progress（默认）-> 接取记 fdState=0（進行中），
+				//                            完成由 379 那条链路记 fdState=1；
+				// questaccept=done          -> 接取即记 fdState=1。
+				//
+				// ★ 为什么默认 progress：14:28~14:32 的日志证明客户端**会**发
+				//   379(COMPLETE_NEW_QUEST_REQ)（complete quest 100/5/101/3004/8
+				//   全部落库了），所以「接取」和「完成」是两个独立事件，
+				//   不该在接取时就写成已完成，否则任务书里会立刻显示「完了」。
+				string acceptMode = FriendOpt("questaccept", "progress").ToLowerInvariant();
+				int state = acceptMode == "done" ? 1 : 0;
+				int acct = session.AccountId ?? 0;
+
+				// v71 -- 拒绝式重复接取（opcode 已按客户端反汇编改正）。
+				//
+				// 15:04 的判定实验证明了：客户端**不看** 362 的状态列表来决定
+				// 给不给任务（我们把 essennewquest 全部 153 个任务都报成已完成，
+				// NPC 照样把任务 1 摆出来、客户端照样发 370）。
+				// 真正的闸门是「服务端拒绝 + 原因码」，客户端 0x59C8E0 那张
+				// 0..10 的文案表就是给这条路径用的：
+				//   1 CANT_START  2 CANT_GIVEUP  3 DIDNT_START
+				//   4 INVALID_QUEST_NUMBER  5 INVALID_CONDITION_NUMBER
+				//   6 NOT_EQUAL_SERVER_VALUE  7 I_AM_NOT_IN_GAME_ROOM
+				//   8 NOT_ENOUGH_CONDITION  9 NOT_EXIST_CHALLENGE_MISSION
+				//  10 ALREADY_STARTED
+				//
+				// ★ v71 关键修正：这两个 opcode 以前用反了。
+				//   371 = 失败（原因码 + 任务号，2 个 u32）   <- 0x5C5DD0 的 switch
+				//   372 = 成功（任务号，1 个 u32）             <- onRecvStartNewQuestOK
+				//   以前「成功」回 371，等于每次接取都告诉客户端「失败，原因=任务号」；
+				//   而「拒绝」回 372，等于告诉客户端「这个任务接上了」，
+				//   于是它把号（我们的原因码 10）当成任务号记成受注中。
+				//
+				// friendopt.ini:
+				//   questrefuse=ab (默认) 载荷 [原因][任务号]
+				//   questrefuse=ba        载荷 [任务号][原因]
+				//   questrefuse=a         载荷 [原因]
+				//   questrefuse=off       不拒绝，一律回成功
+				//   questrefuse=all       连 fdState=0（進行中）也拒绝（默认只拒已完成）
+				// ★ v72 -- 默认值改成 resume：不再「拒绝」，而是「补一条状态」。
+				//
+				// 用户实测诉求是「接过/做过的任务不要再摆出来，NPC 别挂 !」。
+				// 单纯回 371 拒绝只挡得住那一次点击，客户端状态表仍是空的，
+				// 「!」照旧挂着；而且 371 的 reason=10 还会弹一条提示。
+				//
+				// 正确做法是趁这次 370 把状态写进客户端：
+				//   372 START_NEW_QUEST_OK         -> 满足请求 + 建记录（state=2）
+				//   374 CHANGE_NEW_QUEST_STATE_OK  -> 立刻改成真状态（4 完了 / 1 受注中）
+				// 374 走 0x5C6C00 的 find-or-insert，不受 362 那道 map.find 闸门限制，
+				// 所以这一次能把记录真正建起来，之后 NPC 就不再摆它了。
+				string refuseMode = FriendOpt("questrefuse", "resume").ToLowerInvariant();
+				int reason = 10;
+				int known = -1;
+				if (quest > 0 && refuseMode != "off")
+				{
+					try
+					{
+						known = db.QuestStateOf(acct, quest);
+					}
+					catch (Exception ex)
+					{
+						TlLog.Warn("quest known check failed: " + ex.Message);
+					}
+				}
+				// v71 -- 登录宽限：客户端在 362 之后 0.15 秒会自己发 370
+				// （司書のガイド 1/5 的自动重连，人不可能点这么快）。
+				int graceSec = 0;
+				int.TryParse(FriendOpt("questrefusegrace", "10"), out graceSec);
+				bool inGrace = graceSec > 0
+					&& session.OpenedAtUtc != default(DateTime)
+					&& (DateTime.UtcNow - session.OpenedAtUtc).TotalSeconds < graceSec;
+
+				// ★ v73 -- 登录瞬间那条「自动开始」不能落库，必须复位成未受注。
+				//
+				// 现象（用户实测）：1 级新账号（userinfogame.fdExp=0）进公园，
+				//   **全部 NPC 头上没有「!」，对话里也没有可接项**。
+				// 原因：1 级角色唯一能接的就是新手引导「司書のガイド 1」(quest 1)，
+				//   而客户端在登录后 0.1 秒会自己发一条 370 把它接掉
+				//   （日志 `start quest 1 cond=1x106 -> ... (saved)`），
+				//   我们照单落库 → 客户端把它标成受注中 → 连司書的「!」也没了。
+				//
+				// 依据（反汇编）：checkOpenNewQuest 0x5CCD20 第一件事就是
+				//     lea ecx,[ebp+4]
+				//     call 0x5BD6A0        ; 查客户端任务记录表
+				//   「!」完全由这张表决定，state != 0 就不摆出来。
+				//
+				// 处理：宽限窗口内、库里没记录的任务，第一次 370 只做
+				//   372          满足请求（不回客户端会卡在等待）
+				//   374(quest,0) 立刻复位成「未受注」（wire 0），把「!」还回去
+				// 不落库。玩家真的点「接取」时的第二次 370 才走正常落库，
+				// 于是「能接一次 → 完成后不再接」这条链路就成立了。
+				//
+				// friendopt.ini:
+				//   questautoreset=1  (默认) 开
+				//   questautoreset=0  关（退回 v72 行为：自动开始直接落库）
+				string autoReset = FriendOpt("questautoreset", "1").Trim().ToLowerInvariant();
+				if (autoReset != "0" && autoReset != "off" && autoReset != "false"
+					&& inGrace && known < 0 && quest > 0)
+				{
+					if (session.AutoResumeReset == null)
+					{
+						session.AutoResumeReset = new HashSet<int>();
+					}
+					if (session.AutoResumeReset.Add(quest))
+					{
+						Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK)
+							.U32((uint)quest).Payload());
+						byte[] reset = QuestStateOne(quest, 0);
+						if (reset != null)
+						{
+							Send(stream, link, reset);
+						}
+						TlLog.Info("start quest " + quest + " auto-start at login -> 372 + 374(0) reset (not saved)");
+						return;
+					}
+				}
+
+				if ((refuseMode == "resume" || refuseMode == "r") && known >= 0)
+				{
+					int wire = known >= 1 ? 4 : 1;
+					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK)
+						.U32((uint)quest).Payload());
+					byte[] one = QuestStateOne(quest, wire);
+					if (one != null)
+					{
+						Send(stream, link, one);
+					}
+					TlLog.Info("start quest " + quest + " -> resume 372+374 state=" + wire
+						+ " (db=" + known + ", no db write)");
+					return;
+				}
+				bool refuseAll = refuseMode == "all";
+				bool refuseDone = refuseMode != "off" && (refuseAll ? known >= 0 : known >= 1);
+				if (refuseDone && inGrace)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32((uint)quest).Payload());
+					Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_STATE_OK)
+						.Bytes(QuestStateBody(session)).Payload());
+					TlLog.Info("start quest " + quest + " auto-resume in grace -> 372 OK + 362 repush (no db write)");
+					return;
+				}
+				if (refuseDone)
+				{
+					TlWriter fail = new TlWriter((int)TlAgentPacket.START_NEW_QUEST_FAILED);
+					if (refuseMode == "ba")
+					{
+						fail.U32((uint)quest).U32((uint)reason);
+					}
+					else if (refuseMode == "a")
+					{
+						fail.U32((uint)reason);
+					}
+					else
+					{
+						fail.U32((uint)reason).U32((uint)quest);
+					}
+					Send(stream, link, fail.Payload());
+					TlLog.Info("start quest " + quest + " REFUSED (already known, state=" + known
+						+ ") -> 371 FAILED payload=" + refuseMode + " reason=" + reason);
+					return;
+				}
+
+				bool saved = false;
+				if (quest > 0)
+				{
+					try
+					{
+						saved = db.AcceptQuest(acct, quest, state);
+					}
+					catch (Exception ex)
+					{
+						TlLog.Warn("quest accept save failed user=" + acct + " quest=" + quest + ": " + ex.Message);
+					}
+				}
+				TlLog.Info("start quest " + quest + " cond=" + condNum + "x" + condCount
+					+ " -> mode=" + acceptMode + " state=" + state + (saved ? " (saved)" : " (unchanged)"));
+
+				// ★ v74 -- 接取成功后的完整回包序列。
+				//
+				//   372 START_NEW_QUEST_OK        -> 0x5CE460，只做 setNewQuestState(questNum,2)
+				//   368 START_NEW_QUEST_OK_368    -> 0x5CBAD0，setNewQuestState(2)
+				//                                    + 0x5C4300 清开放点
+				//                                    + NPC 台词播报 + UI 刷新
+				//   366 条件进度（每个条件一条）  -> 0x5CDA00，写 manager+0x60[condNum]=point，
+				//                                    然后跑 checkOpenNewQuest /
+				//                                    checkCompleteNewQuest，
+				//                                    达成后客户端自己发 379。
+				//
+				//   顺序不能反：366 的处理函数会去查 manager+0x54[questNum] 的 state，
+				//   表里没记录时会走 "None Type NewQuest!!!" 分支什么都不做。
+				//   所以必须先 372（或 368）把 state 建出来，再推 366。
+				//
+				//   friendopt.ini:
+				//     queststart368=1   (默认) 额外补一个 368，让 NPC 台词和 UI 一起刷新
+				//     queststart368=0   只发 372（v73 行为）
+				Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32((uint)quest).Payload());
+				string start368 = FriendOpt("queststart368", "1").Trim().ToLowerInvariant();
+				if (start368 != "0" && start368 != "off" && start368 != "false")
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK_368)
+						.U32((uint)quest).Payload());
+				}
+				string openMode = FriendOpt("questpointopen", "0").Trim().ToLowerInvariant();
+				bool includeOpen = openMode == "1" || openMode == "on" || openMode == "true";
+				List<byte[]> prog = QuestProgressPackets(quest, includeOpen);
+				for (int i = 0; i < prog.Count; i++)
+				{
+					Send(stream, link, prog[i]);
+				}
 				return;
 			}
 			if (op == (int)TlAgentPacket.INDIVIDUAL_RECORD_GET_REQ)
@@ -2467,13 +2740,33 @@ namespace TalesLand
 			}
 			if (op == 260)
 			{
+				// v71 -- 260 = 客户端「我拿到这个东西了，给我记录」。
+				// 抓包里 10/10 次都紧跟 370(接取) 成功之后，物品是任务奖励
+				// （1900 豆 / 1904 イチゴ / 2315 材料ふろしき / 2319 ドレス）。
+				// 以前只回 261 不落库 -> 重登后奖励消失（我的房间空了）。
+				// questitem=grant（默认）落库；=off 退回旧行为（只回记录）。
 				int item = reader.Remaining >= 4 ? (int)reader.U32() : 0;
 				TlCatalogueItem desc = db.FindItem(item);
 				int shown = desc != null && desc.GrantItemNum > 0 ? desc.GrantItemNum : item;
 				TlCatalogueItem wear = db.FindItem(shown) ?? desc;
 				int days = desc != null && desc.LeaseDays > 0 ? desc.LeaseDays : StarterLeaseDays;
+				string itemMode = FriendOpt("questitem", "grant").ToLowerInvariant();
+				bool granted = false;
+				int acct = session.AccountId ?? 0;
+				if (itemMode != "off" && itemMode != "0" && acct > 0 && shown > 0)
+				{
+					try
+					{
+						granted = db.GrantItem(acct, shown, wear != null ? wear.FdCharacter : 0, days);
+					}
+					catch (Exception ex)
+					{
+						TlLog.Warn("item grant save failed item=" + shown + ": " + ex.Message);
+					}
+				}
 				Send(stream, link, ItemRecord(261, wear, shown, ItemDeadline(session, days), false));
-				TlLog.Info("item record " + item + " -> " + shown);
+				TlLog.Info("item record " + item + " -> " + shown
+					+ (granted ? " (granted, saved)" : " (record only)"));
 				return;
 			}
 			if (op == 465)
@@ -2597,6 +2890,41 @@ namespace TalesLand
 				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_QUEST_INFO_EX_OK)
 					.Bytes(QuestInfoBody(session)).Payload());
 
+				// v71b -- 344 之后再补一条 362。
+				// 客户端 0x5CB530 应用 362 时，先 `map.find(questNum)` 查 this+4，
+				// 查不到就打 "No NewQuest!!!" 跳过；而 this+4 是 344 灌进去的。
+				// 登录时 361(362) 比 343(344) 早十几秒到，那时候表还是空的，
+				// 整份状态被丢光 —— 这就是「362 回了也没用」的真因。
+				// 这里在 344 之后立刻再推一次，此时表已经有货了。
+				string push = FriendOpt("queststatepush", "1").Trim().ToLowerInvariant();
+				if (push != "0" && push != "off" && push != "false")
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_STATE_OK)
+						.Bytes(QuestStateBody(session)).Payload());
+					TlLog.Info("quest state repush after 344");
+				}
+
+				// ★ v72 -- 374 状态批次：本条连接补推一次。
+				//   361 那一刻客户端可能还没建好任务管理器，这里（登录后约
+				//   十秒、已经进到游戏里）再补一遍，确保状态真的写进去了。
+				//   374 是 find-or-insert（0x5C6C00），不依赖 344/362 灌表，
+				//   所以这是「NPC 头上感叹号」唯一可靠的关掉方式。
+				if (!session.QuestState374Sent)
+				{
+					session.QuestState374Sent = true;
+					List<byte[]> sync344 = QuestStateSyncPackets(session);
+					for (int i = 0; i < sync344.Count; i++)
+					{
+						Send(stream, link, sync344[i]);
+					}
+					// ★ v74 -- 状态建好之后再补「進行中」任务的条件进度。
+					List<byte[]> prog344 = QuestProgressAtLogin(session);
+					for (int i = 0; i < prog344.Count; i++)
+					{
+						Send(stream, link, prog344[i]);
+					}
+				}
+
 				// FROZEN v47 -- 344 之后补发「接取 + 完成」。
 				//
 				// ★ 为什么必须服务端主动推：
@@ -2644,9 +2972,13 @@ namespace TalesLand
 					if (firstTime)
 					{
 						Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
-						Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32((uint)bookQuest).Payload());
+						// v72b -- 380 换成 376。380 在客户端是 0x59CA00，一个读
+						// 五个栈参数的函数，拿 4 字节载荷喂它会把任务管理器写坏，
+						// 表现就是「新账号第一次登录之后接不了任何任务」。
+						Send(stream, link, new TlWriter(CompleteQuestOpcode()).U32((uint)bookQuest).Payload());
 						CompleteQuestOf(acct, bookQuest);
-						TlLog.Info("quest book accept+complete " + bookQuest + " (first time, popup once)");
+						TlLog.Info("quest book accept+complete " + bookQuest + " (first time, popup once, complete op="
+							+ CompleteQuestOpcode() + ")");
 					}
 					else
 					{
@@ -2843,8 +3175,9 @@ namespace TalesLand
 				// 客户端回包只带 quest id，服务端不记的话，下一次 344
 				// 刷新就把它当成没做过 —— 这就是童话书「亮一下就灭」的原因。
 				CompleteQuestOf(session.AccountId ?? 0, quest);
-				Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32(quest).Payload());
-				TlLog.Info("complete quest " + quest);
+				// v72b -- 同上：376 才是 onRecvCompleteNewQuestOK，380 不是。
+				Send(stream, link, new TlWriter(CompleteQuestOpcode()).U32(quest).Payload());
+				TlLog.Info("complete quest " + quest + " (op=" + CompleteQuestOpcode() + ")");
 				return;
 			}
 			if (op == 85)
@@ -5385,27 +5718,42 @@ namespace TalesLand
 		//   +0x04 u32 questType   essennewquest.fdQuestType
 		//                         1=通常 8=司書のガイド 9=錬金術 …
 		//   +0x08 u32 0
-		//   +0x0C u32 2           state，2 = 已完成（沿用 v46 起就在用的值）
+		//   +0x0C u32 state       4 = 完了（v71 改正；以前发的 2 在客户端
+		//                         是「受注中」，所以任务书里已完成的任务
+		//                         全显示成進行中）
 		//   +0x10 u32 0
 		//   +0x14 u32 0
 		//
 		// 任务 100 仍然强制包含：童话书那条链路依赖它在列表里。
+		//
+		// ★ v71b -- 这里改成回「这个账号有记录的全部任务」（fdState 0 和 1 都回），
+		//   不再只回已完成的。原因见 362 处理里那条「map@+4 必须先有该任务」的注释：
+		//   客户端 0x5CB530 在应用 362 之前会先 `map.find(questNum)` 查 this+4，
+		//   查不到就打 "No NewQuest!!!" 直接跳过。而 this+4 这份「任务记录表」
+		//   正是靠 344 灌进去的 —— 所以 344 必须先把这个玩家碰过的任务全列出来，
+		//   后面的 362 才可能生效。
 		// ==================================================================
 		private static byte[] QuestInfoBody(Session session)
 		{
 			int userNum = session.AccountId ?? 0;
-			List<TlQuestRow> rows = new List<TlQuestRow>();
+			int doneState = 4;
+			int.TryParse(FriendOpt("questinfostate", "4"), out doneState);
+			if (doneState <= 0)
+			{
+				doneState = 4;
+			}
+			List<TlQuestState> rows = new List<TlQuestState>();
 			EnsureQuestState();
 			if (Database != null && userNum > 0)
 			{
 				try
 				{
-					rows = Database.CompletedQuestRows(userNum);
+					rows = Database.QuestStates(userNum);
 				}
 				catch (Exception ex)
 				{
 					TlLog.Warn("quest rows read failed: " + ex.Message);
-					rows = new List<TlQuestRow>();
+					rows = new List<TlQuestState>();
 				}
 			}
 			bool hasBook = false;
@@ -5419,26 +5767,608 @@ namespace TalesLand
 			}
 			if (BookQuestNum > 0 && !hasBook)
 			{
-				rows.Add(new TlQuestRow { QuestNum = BookQuestNum, QuestType = 1, CompleteUnix = 0 });
-				rows.Sort(delegate(TlQuestRow a, TlQuestRow b) { return a.QuestNum.CompareTo(b.QuestNum); });
+				rows.Add(new TlQuestState { QuestNum = BookQuestNum, QuestType = 1, State = 1 });
+				rows.Sort(delegate(TlQuestState a, TlQuestState b) { return a.QuestNum.CompareTo(b.QuestNum); });
 			}
 			TlWriter w = TlWriter.Bare(4 + rows.Count * 24);
 			w.U32((uint)rows.Count);
 			List<string> shown = new List<string>(rows.Count);
 			for (int i = 0; i < rows.Count; i++)
 			{
-				TlQuestRow r = rows[i];
+				TlQuestState r = rows[i];
+				int st = r.State >= 1 ? doneState : 1;
 				w.U32((uint)r.QuestNum);                              // +0x00
 				w.U32((uint)(r.QuestType > 0 ? r.QuestType : 1));      // +0x04
 				w.U32(0);                                             // +0x08
-				w.U32(2);                                             // +0x0C state=completed
+				w.U32((uint)st);                                      // +0x0C state
 				w.U32(0);                                             // +0x10
 				w.U32(0);                                             // +0x14
-				shown.Add(r.QuestNum + ":t" + (r.QuestType > 0 ? r.QuestType : 1));
+				shown.Add(r.QuestNum + ":" + (st == doneState ? "done" : "open"));
 			}
-			TlLog.Info("quest info -> " + rows.Count + " row(s) completed ["
+			TlLog.Info("quest info -> " + rows.Count + " row(s) ["
 				+ string.Join(",", shown.ToArray()) + "]");
 			return w.Payload();
+		}
+
+		// ==================================================================
+		// v71 -- 362(GET_NEW_QUEST_STATE_OK) 回包。★ 状态值已按客户端反汇编改正。
+		//
+		// 客户端登录后只问一次 361，用这份列表重建任务管理器的状态表
+		// （CTRNewQuestManager，map 在 this+0x54）。NPC 头上那个「!」和
+		// 对话里的可接列表，就是按这张表判定的：state=0(未受注) 才摆出来。
+		//
+		// 链路（反汇编实证）：
+		//   362 handler 0x5B1120  -> log "onRecvGetNewQuestStateOK Size=[%d]"
+		//                         -> 0x5CB530(this=manager, packet)
+		//   0x5CB530 逐条取 questNum@node+0x10、状态在 node+0x1C，
+		//            查表命中后调 0x5C6C00(questNum, wireState)
+		//   0x5C6C00 -> 0x5C2750(wireState) 得到内部状态并写回 map：
+		//
+		//        wire 1 -> 内部 2 = 受注中     （372 onRecvStartNewQuestOK 写的也是 2）
+		//        wire 2 -> 内部 4 = 放棄済み   （onRecvGiveUpNewQuestOK 写 4）
+		//        wire 3 -> 内部 3 = ?
+		//        wire 4 -> 内部 5 = 完了       （onRecvCompleteNewQuestOK 写 5）
+		//        其它   -> 0 = 未受注（还会顺手把这个任务从表里删掉）
+		//
+		// ★ 以前发的是 2，客户端理解成「放棄済み」——等于告诉它「这个任务你
+		//   不要了」，于是 NPC 又把它摆出来。这才是 15:04/15:07 两次
+		//   「153 个任务全报 s2、照样能接」的真正原因，不是格式错。
+		//
+		// 条目 24 字节（和 344 同构，questNum + 5 个 dword，状态在第 4 个 dword）：
+		//   +0x00 questNum
+		//   +0x04 questType
+		//   +0x08 0
+		//   +0x0C state        <- 客户端读的就是这里
+		//   +0x10 0
+		//   +0x14 0
+		//
+		// friendopt.ini:
+		//     queststate=v2  (默认)  count + N×24B（正确格式）
+		//     queststate=v1          count + N×20B（旧格式，留着做对照）
+		//     queststate=v3          count + N×8B
+		//     queststate=off         回 U32(0)，退回 v69 行为
+		//     queststate=test        全部 153 个任务都报「完了」(wire 4)，探针用
+		// ==================================================================
+		private static byte[] QuestStateBody(Session session)
+		{
+			string mode = FriendOpt("queststate", "v2").ToLowerInvariant();
+			if (mode == "off" || mode == "0" || mode == "false")
+			{
+				TlLog.Info("quest state -> off (U32 0)");
+				return TlWriter.Bare(4).U32(0).Payload();
+			}
+			int userNum = session.AccountId ?? 0;
+			List<TlQuestState> rows = new List<TlQuestState>();
+			EnsureQuestState();
+			if (Database != null && userNum > 0)
+			{
+				try
+				{
+					rows = Database.QuestStates(userNum);
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("quest state read failed: " + ex.Message);
+					rows = new List<TlQuestState>();
+				}
+			}
+			int entry;
+			if (mode == "v1")
+			{
+				entry = 20;
+			}
+			else if (mode == "v3")
+			{
+				entry = 8;
+			}
+			else
+			{
+				entry = 24;
+			}
+			// test -- 格式/语义探针：把 essennewquest 里**所有**任务都报成「完了」。
+			// 客户端如果真按 362 建状态，NPC 就一个任务都不给。
+			if (mode.StartsWith("test") && Database != null)
+			{
+				try
+				{
+					List<int> all = Database.AllQuestNums();
+					rows = new List<TlQuestState>(all.Count);
+					for (int i = 0; i < all.Count; i++)
+					{
+						rows.Add(new TlQuestState { QuestNum = all[i], QuestType = 1, State = 1 });
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("quest probe read failed: " + ex.Message);
+				}
+			}
+			else if (mode != "v1" && mode != "v2" && mode != "v3")
+			{
+				mode = "v2";
+			}
+			TlWriter w = TlWriter.Bare(4 + rows.Count * entry);
+			w.U32((uint)rows.Count);
+			List<string> shown = new List<string>(rows.Count);
+			for (int i = 0; i < rows.Count; i++)
+			{
+				TlQuestState r = rows[i];
+				// wire 状态：4 = 完了，1 = 受注中。
+				int st = r.State >= 1 ? 4 : 1;
+				w.U32((uint)r.QuestNum);
+				if (entry == 24)
+				{
+					w.U32((uint)(r.QuestType > 0 ? r.QuestType : 1));  // +0x04 type
+					w.U32(0);                                          // +0x08
+					w.U32((uint)st);                                   // +0x0C state
+					w.U32(0);                                          // +0x10
+					w.U32(0);                                          // +0x14
+				}
+				else if (entry == 8)
+				{
+					w.U32((uint)st);                                   // +0x04 state
+				}
+				else
+				{
+					w.U32((uint)st);                                   // +0x04 state
+					w.U32(0);                                          // +0x08
+					w.U32(0);                                          // +0x0C
+					w.U32(0);                                          // +0x10
+				}
+				shown.Add(r.QuestNum + ":" + (st == 4 ? "done" : "open"));
+			}
+			TlLog.Info("quest state " + mode + " -> " + rows.Count + " row(s) ["
+				+ string.Join(",", shown.ToArray()) + "]");
+			return w.Payload();
+		}
+
+		// ==================================================================
+		// v72 -- 374(CHANGE_NEW_QUEST_STATE_OK) 单条状态推送。★ 这才是让 NPC
+		//        不再挂「!」的那条路。
+		//
+		// 为什么不能用 362 批量推：
+		//   362 的应用函数 0x5CB530 在每条之前先
+		//       mov esi,[node+0x10]      ; questNum
+		//       lea ecx,[ebp+4]          ; manager+4 的「任务记录表」
+		//       call 0x5BCC00            ; map::find
+		//       je   0x5CB624            ; 查不到 -> 打 "No NewQuest!!!" 跳过
+		//   所以 362 只能「改」不能「建」。登录瞬间那张表是空的，整份列表
+		//   被一条条跳过，客户端状态表仍然是空的 —— NPC 自然全是「!」。
+		//
+		// 374 走的是另一条路：
+		//   0x59C940 -> 0x5CEB90(this, questNum, wireState)
+		//              -> 0x5C6C00(this, questNum, wireState)
+		//                 wire 1..4 -> 内部 2/4/3/5，find-or-INSERT 写
+		//                 manager+0x54，没有前置记录也照建。
+		//
+		// 载荷 8 字节：[questNum u32][wireState u32]
+		//   wire 4 = 完了     -> NPC 不再摆出来，对话里也没有可接项
+		//   wire 1 = 受注中   -> 同上，因为「进行中」不是「可接」
+		//   wire 0 = 未受注   -> 会重新摆出来（千万别发）
+		//
+		// friendopt.ini:
+		//   queststate374=1      (默认) 登录时按 tbluserquest 逐条推
+		//   queststate374=0      关闭，退回只发 362 的旧行为
+		//   queststate374max=N   最多推 N 条（默认 400，防止任务太多刷爆）
+		// ==================================================================
+		private static List<byte[]> QuestStateSyncPackets(Session session)
+		{
+			List<byte[]> list = new List<byte[]>();
+			string mode = FriendOpt("queststate374", "1").Trim().ToLowerInvariant();
+			if (mode == "0" || mode == "off" || mode == "false")
+			{
+				TlLog.Info("quest state 374 -> off");
+				return list;
+			}
+			int userNum = session.AccountId ?? 0;
+			if (Database == null || userNum <= 0)
+			{
+				return list;
+			}
+			List<TlQuestState> rows;
+			try
+			{
+				EnsureQuestState();
+				rows = Database.QuestStates(userNum);
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("quest 374 read failed: " + ex.Message);
+				return list;
+			}
+			int max = 400;
+			int.TryParse(FriendOpt("queststate374max", "400"), out max);
+			if (max <= 0)
+			{
+				max = 400;
+			}
+			int done = 0;
+			int open = 0;
+			List<string> shown = new List<string>(rows.Count);
+			for (int i = 0; i < rows.Count && (done + open) < max; i++)
+			{
+				TlQuestState r = rows[i];
+				if (r.QuestNum <= 0)
+				{
+					continue;
+				}
+				int wire = r.State >= 1 ? 4 : 1;
+				if (wire == 4)
+				{
+					done++;
+				}
+				else
+				{
+					open++;
+				}
+				shown.Add(r.QuestNum + (wire == 4 ? ":done" : ":open"));
+				list.Add(new TlWriter((int)TlAgentPacket.CHANGE_NEW_QUEST_STATE_OK)
+					.U32((uint)r.QuestNum)
+					.U32((uint)wire)
+					.Payload());
+			}
+			TlLog.Info("quest state 374 -> " + list.Count + " packet(s) (done=" + done
+				+ " open=" + open + ") [" + string.Join(",", shown.ToArray()) + "]");
+			return list;
+		}
+
+		// ==================================================================
+		// v72b -- 「任务完成」回包用哪个 opcode。
+		//
+		// 客户端 handler 表（0xB1D6E0，索引 = opcode - 249）实证：
+		//   376 -> 0x59C980 -> 0x5C71A0
+		//          日志 "CTRNewQuestManager::onRecvCompleteNewQuestOK QuestNum=[%d]"
+		//          函数体：getQuestType(questNum) 为 10/12 时提前返回，
+		//                  否则 log "setNewQuestState 1 ... state=5"，
+		//                  再 find-or-insert 写 manager+0x54，state=5（完了）。
+		//          ← 这才是 COMPLETE_NEW_QUEST_OK，载荷 1 个 u32。
+		//
+		//   380 -> 0x59CA00
+		//          函数体第一句是 push ebx/ebp/esi/edi + call 0x8B5160，
+		//          然后连读 [esp+0x2c] [esp+0x30] [esp+0x34] [esp+0x38]
+		//          [esp+0x3c] 五个栈参数并做 vtable 调用。
+		//          它根本不是任务回包 —— 拿 4 字节载荷去喂它，等于让它拿
+		//          栈上的垃圾当任务号去刷任务管理器。
+		//          ★ 这就是「老账号正常、新账号接不了任务」的原因：
+		//            新账号第一次登录会走 344 的 firstTime 分支发 372+380，
+		//            任务管理器被写坏之后，NPC 对话里就再也点不出任务了。
+		//
+		// friendopt.ini:
+		//   questcomplete=376  (默认，正确)
+		//   questcomplete=380  退回旧行为（对照/排查用）
+		// ==================================================================
+		private static int CompleteQuestOpcode()
+		{
+			int op = 376;
+			int.TryParse(FriendOpt("questcomplete", "376").Trim(), out op);
+			if (op <= 0)
+			{
+				op = 376;
+			}
+			return op;
+		}
+
+		// 单条：把一个任务的状态推给客户端。questNum<=0 时什么都不做。
+		private static byte[] QuestStateOne(int questNum, int wireState)
+		{
+			if (questNum <= 0)
+			{
+				return null;
+			}
+			return new TlWriter((int)TlAgentPacket.CHANGE_NEW_QUEST_STATE_OK)
+				.U32((uint)questNum)
+				.U32((uint)wireState)
+				.Payload();
+		}
+
+		// ==================================================================
+		// v74 -- 任务条件进度表（366 / NEW_QUEST_UPDATE_ACCUMULABLE_POINT_OK）
+		//
+		// 【为什么需要这一段】
+		//   「任务接得上、但永远完成不了、任务书里也是空白」的真因是：
+		//   客户端判定「能否完成」用的是**本地静态条件表 + 服务端下发的达成值**。
+		//   达成值只能由服务端推，而参考服务端从来没推过。
+		//
+		// 【客户端反汇编依据】
+		//   op 366 handler = 0x59C800 -> 0x5CDA00(manager, questNum, condNum, point)
+		//     日志 "CTRNewQuestManager::onRecvNewQuestUpdateAccumulablePointOK
+		//           QuestNum=[%d], ConditionNum=[%d], Point=[%d]"
+		//     函数体：
+		//       find-or-insert  manager+0x60[condNum] = point
+		//       0x5CCA00(questNum, condNum, point)   -> manager+0x84（DB 累计）
+		//       查 manager+0x54[questNum] 的 state
+		//         state==1(开放)  -> checkOpenNewQuest 0x5CCD20 + 0x5CD050
+		//         其它            -> 0x5C3F30/0x5C3F80 判定后进 0x5CDB08
+		//                            -> 0x5CCD20 + 0x5CC2C0
+		//       0x5CC2C0 内部命中 0xB21890
+		//         "checkCompleteNewQuest NewQuestNum=[%d], NewQuestConditionNum=[%d],
+		//          GoalAchievedPoint=[%d], GoalPoint=[%d]"
+		//         达成后打 0xB22008
+		//         "onRecvNewQuestUpdateAccumulablePointOK CompleteNewQuest OK!!!"
+		//         然后客户端自己发 379(COMPLETE_NEW_QUEST_REQ)。
+		//   => 只要把每个完成条件的达成值推到 >= GoalPoint，任务就能完成。
+		//
+		// 【GoalPoint 从哪来】
+		//   GoalPoint 是客户端本地数据，服务端 MySQL 的 essennewquest 只有 7 列、
+		//   没有条件也没有目标值。所以这里直接从客户端 pkg 里把两张条件表导出来：
+		//     tr4.pkg : script\usp_newQuest_script_questOpenCondition.txt
+		//               script\usp_newQuest_script_questCompleteCondition.txt
+		//   列：fdNum, fdQuestNum, fdType, fdOperatorType, fdGoalPoint,
+		//       fdAccumulablePoint, fdConsume
+		//   导出成 questcond.csv 放在服务端运行目录：
+		//     questNum, kind(1=开放 2=完成), condNum, goalPoint, condType, operatorType
+		//
+		// 【friendopt.ini】
+		//   questpoint=goal   (默认) 接取时把每个完成条件直接推成 GoalPoint，
+		//                            任务立刻可交 —— 用来验证「完成之后不再给接」
+		//   questpoint=zero   只推 0，把条件条目建出来但不推进（观察任务书能否渲染）
+		//   questpoint=half   推 GoalPoint/2
+		//   questpoint=off    完全不推（退回 v73 行为）
+		//   questpointopen=0  连「开放条件」也一起推（默认 1，只推完成条件）
+		//   questcondfile=questcond.csv   条件表文件名
+		// ==================================================================
+		private sealed class QuestCond
+		{
+			public int QuestNum;
+			public int Kind;      // 1 = 开放条件, 2 = 完成条件
+			public int CondNum;
+			public int GoalPoint;
+			public int CondType;
+			public int OperatorType;
+		}
+
+		private static Dictionary<int, List<QuestCond>> _questCondByQuest;
+		private static string _questCondFile;
+		private static DateTime _questCondStamp;
+
+		private static Dictionary<int, List<QuestCond>> QuestCondTable()
+		{
+			string file = FriendOpt("questcondfile", "questcond.csv").Trim();
+			if (string.IsNullOrEmpty(file))
+			{
+				file = "questcond.csv";
+			}
+			string path = file;
+			if (!Path.IsPathRooted(path))
+			{
+				path = Path.Combine(Environment.CurrentDirectory, file);
+			}
+			DateTime stamp = DateTime.MinValue;
+			try
+			{
+				if (File.Exists(path))
+				{
+					stamp = File.GetLastWriteTimeUtc(path);
+				}
+			}
+			catch
+			{
+			}
+			if (_questCondByQuest != null && _questCondFile == path && _questCondStamp == stamp)
+			{
+				return _questCondByQuest;
+			}
+			Dictionary<int, List<QuestCond>> map = new Dictionary<int, List<QuestCond>>();
+			int rows = 0;
+			try
+			{
+				if (!File.Exists(path))
+				{
+					TlLog.Warn("questcond: file not found -> " + path);
+				}
+				else
+				{
+					string[] lines = File.ReadAllLines(path);
+					for (int i = 0; i < lines.Length; i++)
+					{
+						string line = lines[i].Trim();
+						if (line.Length == 0 || line[0] == '#')
+						{
+							continue;
+						}
+						string[] p = line.Split(',');
+						if (p.Length < 4)
+						{
+							continue;
+						}
+						QuestCond c = new QuestCond();
+						if (!int.TryParse(p[0].Trim(), out c.QuestNum)) { continue; }
+						if (!int.TryParse(p[1].Trim(), out c.Kind)) { continue; }
+						if (!int.TryParse(p[2].Trim(), out c.CondNum)) { continue; }
+						if (!int.TryParse(p[3].Trim(), out c.GoalPoint)) { continue; }
+						c.CondType = p.Length > 4 ? ParseIntOr(p[4], 0) : 0;
+						c.OperatorType = p.Length > 5 ? ParseIntOr(p[5], 0) : 0;
+						if (c.QuestNum <= 0 || c.CondNum <= 0)
+						{
+							continue;
+						}
+						List<QuestCond> list;
+						if (!map.TryGetValue(c.QuestNum, out list))
+						{
+							list = new List<QuestCond>();
+							map[c.QuestNum] = list;
+						}
+						list.Add(c);
+						rows++;
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("questcond read failed: " + ex.Message);
+			}
+			_questCondByQuest = map;
+			_questCondFile = path;
+			_questCondStamp = stamp;
+			TlLog.Info("questcond -> " + rows + " row(s), " + map.Count + " quest(s) from " + path);
+			return map;
+		}
+
+		private static int ParseIntOr(string s, int fallback)
+		{
+			int v;
+			if (int.TryParse((s ?? "").Trim(), out v))
+			{
+				return v;
+			}
+			return fallback;
+		}
+
+		// 单条 366：把一个条件的达成值推给客户端。
+		private static byte[] QuestPointOne(int questNum, int condNum, int point)
+		{
+			if (questNum <= 0 || condNum <= 0)
+			{
+				return null;
+			}
+			return new TlWriter((int)TlAgentPacket.NEW_QUEST_UPDATE_ACCUMULABLE_POINT_OK)
+				.U32((uint)questNum)
+				.U32((uint)condNum)
+				.U32((uint)point)
+				.Payload();
+		}
+
+		// 一个任务的全部条件进度包。
+		//
+		// includeOpen 决定是否连「开放条件」一起推。默认只推完成条件：
+		// 开放条件推满会让客户端认为后续任务也「已开放」，副作用比收益大。
+		//
+		// modeOverride 为 null 时用 friendopt.ini 的 questpoint；
+		// 登录补推会显式传 "zero"，避免「一登录就把所有已接任务全部完成」。
+		private static List<byte[]> QuestProgressPackets(int questNum, bool includeOpen)
+		{
+			return QuestProgressPackets(questNum, includeOpen, null);
+		}
+
+		private static List<byte[]> QuestProgressPackets(int questNum, bool includeOpen, string modeOverride)
+		{
+			List<byte[]> list = new List<byte[]>();
+			if (questNum <= 0)
+			{
+				return list;
+			}
+			string mode = modeOverride;
+			if (string.IsNullOrEmpty(mode))
+			{
+				mode = FriendOpt("questpoint", "goal").Trim().ToLowerInvariant();
+			}
+			if (mode == "0" || mode == "off" || mode == "false")
+			{
+				return list;
+			}
+			List<QuestCond> conds;
+			if (!QuestCondTable().TryGetValue(questNum, out conds) || conds == null || conds.Count == 0)
+			{
+				TlLog.Info("quest point " + questNum + " -> no condition row (questcond.csv)");
+				return list;
+			}
+			List<string> shown = new List<string>(conds.Count);
+			for (int i = 0; i < conds.Count; i++)
+			{
+				QuestCond c = conds[i];
+				if (c.Kind == 1 && !includeOpen)
+				{
+					continue;
+				}
+				int point;
+				if (mode == "zero")
+				{
+					point = 0;
+				}
+				else if (mode == "half")
+				{
+					point = c.GoalPoint > 0 ? c.GoalPoint / 2 : 0;
+				}
+				else
+				{
+					// goal（默认）：直接顶到目标值。
+					// GoalPoint==0 的条件（例如 fdType=0/fdOperatorType=4 的占位行）
+					// 推 0 就够，推 1 反而可能越界。
+					point = c.GoalPoint;
+				}
+				byte[] one = QuestPointOne(questNum, c.CondNum, point);
+				if (one != null)
+				{
+					list.Add(one);
+					shown.Add(c.CondNum + "=" + point + "/" + c.GoalPoint);
+				}
+			}
+			TlLog.Info("quest point " + questNum + " -> " + list.Count + " packet(s) mode=" + mode
+				+ " [" + string.Join(",", shown.ToArray()) + "]");
+			return list;
+		}
+
+		// 登录时把「進行中」任务的已有条件进度补推一遍。
+		//
+		// 为什么需要：366 是单条推送，客户端不会持久化达成值；
+		// 重登之后 manager+0x60 是空的，任务书里的进度条会回到 0/目标值，
+		// 任务也就重新变成「不可完成」。这里按 tbluserquest 里 fdState=0 的行
+		// 逐条补推，等价于「把服务端记录的任务进度恢复给客户端」。
+		//
+		// friendopt.ini:
+		//   questpointlogin=1  (默认) 开
+		//   questpointlogin=0  关（只在接取那一刻推）
+		//   questpointloginmax=N 最多处理 N 个任务（默认 60）
+		//   questpointloginmode=zero (默认) 只推 0，把条件条目建出来但不推进
+		//                        goal        按 questpoint 的规则推（会让已接任务
+		//                                    一登录就全部变成可交，慎用）
+		private static List<byte[]> QuestProgressAtLogin(Session session)
+		{
+			List<byte[]> list = new List<byte[]>();
+			string mode = FriendOpt("questpointlogin", "1").Trim().ToLowerInvariant();
+			if (mode == "0" || mode == "off" || mode == "false")
+			{
+				return list;
+			}
+			string loginMode = FriendOpt("questpointloginmode", "zero").Trim().ToLowerInvariant();
+			if (loginMode != "goal" && loginMode != "half")
+			{
+				loginMode = "zero";
+			}
+			int userNum = session.AccountId ?? 0;
+			if (Database == null || userNum <= 0)
+			{
+				return list;
+			}
+			List<TlQuestState> rows;
+			try
+			{
+				EnsureQuestState();
+				rows = Database.QuestStates(userNum);
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("quest point login read failed: " + ex.Message);
+				return list;
+			}
+			int max = 60;
+			int.TryParse(FriendOpt("questpointloginmax", "60"), out max);
+			if (max <= 0)
+			{
+				max = 60;
+			}
+			int handled = 0;
+			List<string> shown = new List<string>();
+			for (int i = 0; i < rows.Count && handled < max; i++)
+			{
+				TlQuestState r = rows[i];
+				// 只补「進行中」（fdState=0）。已完成的任务不需要进度。
+				if (r.QuestNum <= 0 || r.State >= 1)
+				{
+					continue;
+				}
+				List<byte[]> one = QuestProgressPackets(r.QuestNum, false, loginMode);
+				if (one.Count == 0)
+				{
+					continue;
+				}
+				handled++;
+				shown.Add(r.QuestNum + ":" + one.Count);
+				list.AddRange(one);
+			}
+			TlLog.Info("quest point login -> " + handled + " quest(s), " + list.Count
+				+ " packet(s) [" + string.Join(",", shown.ToArray()) + "]");
+			return list;
 		}
 
 		// ------------------------------------------------------------------

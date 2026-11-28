@@ -312,18 +312,86 @@ namespace TalesLand
         GET_NEW_QUEST_STATE_REQ = 361,
         GET_NEW_QUEST_STATE_OK = 362,
         GET_NEW_QUEST_STATE_FAILED = 363,
-        GET_NEW_QUEST_ACCUMULABLE_POINT_REQ = 364,
-        GET_NEW_QUEST_ACCUMULABLE_POINT_OK = 365,
-        GET_NEW_QUEST_ACCUMULABLE_POINT_FAILED = 366,
-        NEW_QUEST_UPDATE_ACCUMULABLE_POINT_REQ = 367,
-        NEW_QUEST_UPDATE_ACCUMULABLE_POINT_OK = 368,
-        NEW_QUEST_UPDATE_ACCUMULABLE_POINT_FAILED = 369,
+        // ==============================================================
+        // ★ v74 -- 364..369 全部按客户端 handler 逐个反汇编重新正名。
+        //   以前这一段整体错位了一格（364 被当成「请求」、366 被当成「失败」），
+        //   所以服务端从来没有真正推过任务条件进度。
+        //
+        //   364 -> 0x5B11A0 -> 0x5CDF80
+        //          日志 "CTRNewQuestManager::onRecvGetNewQuestAccumulablePointOK Size=[%d]"
+        //          => 364 本身就是 OK（服务端 -> 客户端，整表下发），不是请求。
+        //          整表下发会把 manager+0x60 先清空再重填，所以只适合一次性铺底。
+        //   365 -> 0x59C770
+        //          日志 "CTRNetEventHandler::onRecvGetNewQuestAccumulablePointFailed"
+        //          => 364 的失败回包。
+        //   366 -> 0x59C800 -> 0x5CDA00(manager, questNum, condNum, point)
+        //          日志 "CTRNewQuestManager::onRecvNewQuestUpdateAccumulablePointOK
+        //                QuestNum=[%d], ConditionNum=[%d], Point=[%d]"
+        //          载荷 = 3 个 u32。★ 这是唯一能单条推进任务进度的通道。
+        //   367 -> 0x59C820 -> 0x5CC070
+        //          日志 "...onRecvNewQuestUpdateAccumulablePointFailed
+        //                QuestNum=[%d], ConditionNum=[%d], Reason=[%d]"
+        //          => 366 的失败回包。
+        //   368 -> 0x59C860 -> 0x5CBAD0
+        //          日志 "CTRNewQuestManager::onRecvStartNewQuestOK QuestNum=[%d]"
+        //          函数体 = setNewQuestState(questNum,2)（find-or-insert manager+0x54）
+        //                 + 0x5C4300 清开放点 + NPC 台词播报 + UI 刷新
+        //          => 这才是「接取成功」的完整回包，比 372 多了台词和 UI 两步。
+        //   369 -> 0x59C890 -> 0x5C5C40(manager, p1, p2)   载荷 2 个 u32
+        // ==============================================================
+        GET_NEW_QUEST_ACCUMULABLE_POINT_OK = 364,
+        GET_NEW_QUEST_ACCUMULABLE_POINT_FAILED = 365,
+        NEW_QUEST_UPDATE_ACCUMULABLE_POINT_OK = 366,
+        NEW_QUEST_UPDATE_ACCUMULABLE_POINT_FAILED = 367,
+        START_NEW_QUEST_OK_368 = 368,
+        UNK_369 = 369,
         START_NEW_QUEST_REQ = 370,
-        START_NEW_QUEST_OK = 371,
-        START_NEW_QUEST_FAILED = 372,
+        // v71 -- 这两个值在参考服务端里是反的，已按客户端反汇编改正：
+        //   opcode 371 -> 客户端 handler 0x59C8E0 -> 0x5C5DD0，
+        //                 函数体是一张 arg1(0..10) 的 switch，文案正是
+        //                 FAILED_DB_ERROR / CANT_START / CANT_GIVEUP / DIDNT_START /
+        //                 INVALID_QUEST_NUMBER / INVALID_CONDITION_NUMBER /
+        //                 NOT_EQUAL_SERVER_VALUE / I_AM_NOT_IN_GAME_ROOM /
+        //                 NOT_ENOUGH_CONDITION / NOT_EXIST_CHALLENGE_MISSION /
+        //                 ALREADY_STARTED  -> 371 是「失败 + 原因码」，2 个 u32。
+        //   opcode 372 -> 客户端 handler 0x59C900 -> 0x5CE460，
+        //                 日志串 "CTRNewQuestManager::onRecvStartNewQuestOK QuestNum=[%d]"，
+        //                 把该任务置为 state=2（受注中）-> 372 是「接取成功」，1 个 u32。
+        START_NEW_QUEST_FAILED = 371,
+        START_NEW_QUEST_OK = 372,
         UNK_373 = 373,
+        // ==============================================================
+        // ★ v72 -- 374 的真名：CHANGE_NEW_QUEST_STATE_OK，不是 GIVE_UP。
+        //
+        // 客户端 handler 表在 0xB1D6E0，索引 = opcode - 249（全量反汇编实证）：
+        //   374 -> 0x59C940 -> 0x5CEB90
+        //   0x5CEB90 日志串 "NewQuest=[%d] Change State=[%d] OK!!!"
+        //   函数体：arg1 = questNum，arg2 = wireState
+        //           第一件事就是 call 0x5C6C00(this, questNum, wireState)
+        //
+        //   0x5C6C00 是真正的「状态写入器」，wire -> 内部：
+        //       wire 0 -> 0 未受注（0x5CEB90 会额外跑 0x5CB7C0/0x5CB810/
+        //                        0x5C46B0/0x5CB860 四条清理，把「!」重新摆出来）
+        //       wire 1 -> 2 受注中
+        //       wire 2 -> 4 放棄済み
+        //       wire 3 -> 3
+        //       wire 4 -> 5 完了        <- 这个才是「不再摆出来」
+        //       其它   -> 0
+        //   然后 find-or-insert 写进 manager+0x54 那张表。
+        //
+        // ★★ 关键差异：0x5C6C00 是 find-or-INSERT，不需要前置记录。
+        //    而 362 的批量应用函数 0x5CB530 在每条之前会先
+        //    map.find(manager+4, questNum)，查不到就打 "No NewQuest!!!"
+        //    跳过 —— 这就是「362 发 19 行全部被丢弃」的真正原因。
+        //    所以要让 NPC 不再挂「!」，必须走 374 单条推送，不能靠 362。
+        // ==============================================================
+        CHANGE_NEW_QUEST_STATE_OK = 374,
         GIVE_UP_NEW_QUEST_OK = 374,
         GIVE_UP_NEW_QUEST_FAILED = 375,
+        // 376 -> 0x59C980 -> 0x5C71A0 "onRecvCompleteNewQuestOK QuestNum=[%d]"
+        //   置 state=5（完了），同样 find-or-insert。类型 10/12 会提前返回。
+        //   参考服务端把它写成 380，是错的。
+        COMPLETE_NEW_QUEST_OK_376 = 376,
         UNK_376 = 376,
         UNK_377 = 377,
         CHECK_NEW_QUEST_CONDITION_FAILED = 378,
