@@ -3659,14 +3659,27 @@ namespace TalesLand
 				// code path from the normal one. The list contents are therefore
 				// the only variable left, and they are selectable:
 				//
-				//   all   = [BaseModelId] + 201..205 item ids   (current default)
+				//   all   = every owned character model      (default)
 				//   base  = [BaseModelId] only
 				//   model = [ModelId] only   <- the model actually being worn
 				//
-				// BaseModelId is the character SLOT number (1 here) while
-				// ModelId is the real avatar model (202). If the client feeds
-				// this list straight into the model loader, a slot number there
-				// is garbage.
+				// ------------------------------------------------------------
+				// v75 (2026-11-28) -- why the new characters never showed up:
+				//
+				// The old code only collected items whose fdCharacter was in
+				// 201..205. That range is wrong. tblavataritemdesc holds 20
+				// character rows (fdItemCategory=1001, fdPosition=0) and their
+				// model numbers are 1..15 *and* 201..205:
+				//
+				//   item 1/198/379/556/745/926/1549/1119/1304/1550 -> model 1..10
+				//   item 3387/3393/3399/3405/3411                   -> model 11..15
+				//   item 2117/2122/2127/2132/2137                   -> model 201..205
+				//
+				// So a user who owned 1,11,12,13,14,15,201,202,204 was told it
+				// owned only 1,201,202,204 -- the 5 shop characters bought in
+				// 11..15 were filtered out before the packet was even built.
+				// The reply now keys off fdItemCategory instead of a range.
+				// ------------------------------------------------------------
 				string charMode = FriendOpt("charlist", "all");
 				List<int> nums = new List<int>();
 				if (charMode == "model")
@@ -3678,33 +3691,26 @@ namespace TalesLand
 				}
 				else
 				{
-					if (me != null && me.BaseModelId > 0)
-					{
-						nums.Add(me.BaseModelId);
-					}
 					if (me != null && charMode != "base")
 					{
-						// The extra entries below are fdCharacter ids of character
-						// ITEMS (201..205), not necessarily usable model ids.
-						List<int> period = new List<int>();
+						// Every owned avatar character, whatever its model number.
 						foreach (TlItem it in me.Items)
 						{
-							if (it.FdCharacter >= 201 && it.FdCharacter <= 205 && !period.Contains(it.FdCharacter))
+							if (it.IsCharacterItem && it.FdCharacter > 0 && !nums.Contains(it.FdCharacter))
 							{
-								period.Add(it.FdCharacter);
+								nums.Add(it.FdCharacter);
 							}
 						}
-						period.Sort();
-						foreach (int id in period)
-						{
-							if (!nums.Contains(id))
-							{
-								nums.Add(id);
-							}
-						}
+						nums.Sort();
+					}
+					// The creation-set model is always selectable even if the
+					// matching row is missing from tblavatarusercharacter.
+					if (me != null && me.BaseModelId > 0 && !nums.Contains(me.BaseModelId))
+					{
+						nums.Insert(0, me.BaseModelId);
 					}
 				}
-				TlWriter body = TlWriter.Bare(16).U8(nums.Count);
+				TlWriter body = TlWriter.Bare(4 + nums.Count * 2).U8(nums.Count);
 				foreach (int n in nums)
 				{
 					body.U16(n);
@@ -3713,6 +3719,7 @@ namespace TalesLand
 				TlLog.Info("myroom kind 0 mode=" + charMode
 					+ " base=" + (me != null ? me.BaseModelId : -1)
 					+ " model=" + (me != null ? me.ModelId : -1)
+					+ " owned=" + (me != null ? me.Items.Count : -1)
 					+ " -> character list " + string.Join(",", nums.ConvertAll(n => n.ToString()).ToArray()));
 				return;
 			}

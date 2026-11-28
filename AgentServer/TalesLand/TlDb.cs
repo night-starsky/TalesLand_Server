@@ -12,9 +12,26 @@ namespace TalesLand
 		public int FdCharacter;
 		public int FdPosition;
 		public int FdItemKind;
+		// tblavataritemdesc.fdItemCategory. 1001 is the "character" bucket
+		// (20 rows, every one of them fdPosition=0). It is the only reliable
+		// way to tell an avatar-character item from a normal equip item --
+		// the model numbers themselves are 1..15 and 201..205, so any
+		// numeric range test drops half of them. See IsCharacterItem().
+		public int FdItemCategory;
 		public bool Equipped;
 		public int AcquiredAt;
 		public long ExpireUnix;
+
+		public const int CategoryCharacter = 1001;
+
+		/// <summary>
+		/// True when this row is an avatar character (a selectable model),
+		/// not a head/top/down/foot/accessory/functional item.
+		/// </summary>
+		public bool IsCharacterItem
+		{
+			get { return FdItemCategory == CategoryCharacter && FdPosition == 0; }
+		}
 	}
 
 	/// <summary>
@@ -80,6 +97,7 @@ namespace TalesLand
 		public int FdCharacter;
 		public int FdPosition;
 		public int FdItemKind;
+		public int FdItemCategory;
 		public int GameMoney;
 		public int Cash;
 		public int GrantItemNum;
@@ -235,7 +253,7 @@ namespace TalesLand
 		{
 			using (MySqlConnection c = Open())
 			using (MySqlCommand cmd = new MySqlCommand(
-				"SELECT fdItemNum, fdType, fdCharacter, fdPosition, fdItemKind, fdGameMoney, fdCash, fdItemName FROM tblavataritemdesc ORDER BY fdItemNum", c))
+				"SELECT fdItemNum, fdType, fdCharacter, fdPosition, fdItemKind, fdGameMoney, fdCash, fdItemName, fdItemCategory FROM tblavataritemdesc ORDER BY fdItemNum", c))
 			using (MySqlDataReader rd = cmd.ExecuteReader())
 			{
 				while (rd.Read())
@@ -250,6 +268,7 @@ namespace TalesLand
 						GameMoney = ToInt(rd, 5),
 						Cash = ToInt(rd, 6),
 						GrantItemNum = ToInt(rd, 0),
+						FdItemCategory = ToInt(rd, 8),
 						LeaseDays = PeriodDays(rd.IsDBNull(7) ? "" : rd.GetString(7))
 					};
 					_catalogue.Add(row);
@@ -601,7 +620,11 @@ namespace TalesLand
 				ch.Items = LoadItems(ch.Id);
 				foreach (TlItem it in ch.Items)
 				{
-					if (it.Equipped && it.FdPosition == 0 && it.FdCharacter >= 201 && it.FdCharacter <= 205)
+					// v68-solid-fix: the worn model is ANY owned character item
+					// (fdItemCategory 1001), not just the 201..205 range. The
+					// catalogue's character models are 1..15 AND 201..205, so
+					// the old numeric test silently ignored 1..15.
+					if (it.Equipped && it.IsCharacterItem)
 					{
 						ch.ModelId = it.FdCharacter;
 						break;
@@ -694,6 +717,7 @@ namespace TalesLand
 							FdCharacter = shown != null ? shown.FdCharacter : fdCharacter,
 							FdPosition = shown != null ? shown.FdPosition : 0,
 							FdItemKind = shown != null ? shown.FdItemKind : 0,
+							FdItemCategory = shown != null ? shown.FdItemCategory : 0,
 							Equipped = rd.GetInt32(2) != 0,
 							AcquiredAt = rd.IsDBNull(3) ? 0 : Convert.ToInt32(rd.GetInt64(3)),
 							ExpireUnix = rd.IsDBNull(4) ? 0 : rd.GetInt64(4)
