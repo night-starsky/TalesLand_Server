@@ -544,6 +544,14 @@ namespace TalesLand
 			// 门禁位是客户端进程内存里的东西，进程一退就清零，所以必须每次
 			// 登录重新发一次；用 Session 字段做粒度，而不是按账号落盘。
 			public bool BookRewardSent;
+			// 部分客户端在频道切换后会丢掉 ServerSetting 那张 map
+			// （CheckFarmPeirod 回落到默认 "1"），于是进农场走 0x8059CE 的
+			// 过期分支 -> 0x805A02 -> 0x804B10 -> gui\Farm\FarmTicketBuy.gui
+			// 缺文件 -> "Cannot open file!"。这个位用来做「补发设置包」的节流。
+			public bool SettingsReplayed;
+			// 上一次补发设置包的时刻（UTC）。settingsreplay=poll 时用它限速，
+			// 否则 op15 + op12 一对轮询会在 4 毫秒内连发两包。
+			public DateTime SettingsReplayAt = DateTime.MinValue;
 		}
 
 		private static void Run(NetworkStream stream, string remote, TlDb db)
@@ -2797,6 +2805,13 @@ namespace TalesLand
 				}
 				SendRoomNotes(joined.Others);
 				TlLog.Info("enter channel kind " + kind + " index " + (session.GameIndex ?? 0) + " map " + map + " fields " + field0 + "," + field1 + "," + extra);
+				// 进频道是客户端重建 ServerSetting 那张 map 的时刻，这里补一发，
+				// 保证 CheckFarmPeirod=0 在进公园之后仍然在客户端手里。
+				ReplayServerSettings(stream, link, db, session, "channel " + kind, 0);
+				// 同一次进频道，客户端也可能把 myFarm 单例清空。ebx==0 时
+				// 0x8059CE 会跳过 myFarm 检查，但万一设置包又没吃上，这里
+				// 至少保证单例是满的（名字 + 2099 期限），两条路都留活口。
+				PushMyFarm(stream, link, session, db);
 				return;
 			}
 			if (op == (int)TlAgentPacket.GET_USER_ITEM_ATTR_REQ)
@@ -3207,6 +3222,37 @@ namespace TalesLand
 				// = 聊天农场列表彻底空。
 				int listTab = 1;
 				int selfFarm = ResolveFarmId(0, session);
+				// ==========================================================
+				// v68-solid + 设置补发（friendopt.ini: settingsreplay）
+				//
+				// 现场证据（2026-11-29 17:39，原版 trgame.exe）：
+				//   服务端每次轮询都下发 farm period farm=5 a=4102358400000
+				//   nameLen=4 name='test' public=1 —— 名字非空、期限 2099；
+				//   但点「Myファームに入る」仍然弹出
+				//     gui\Farm\FarmTicketBuy.gui: Cannot open file!
+				//   服务端没有收到 opcode 0x3F2，说明走的是 0x805A08 过期分支
+				//   而不是 0x805B47 无农场分支。
+				//
+				// 过期分支要成立必须 ebx != 0，而 ebx = atoi(0x93D7A0(
+				//   "CheckFarmPeirod", "1"))。也就是客户端那张 map 里查不到
+				//   我们下发的 0。而 0x93D7A0 读的 +0x1EFB4 和设置包解析器
+				//   写入的 +0x1EFB0 是同一张表（type 1/2/3 都写这里），
+				//   所以只能是「包在频道切换后被丢了」或「登录那次没吃到」。
+				//
+				// 对策：在农场列表轮询里补发设置包。
+				//   settingsreplay=once (默认) 每次登录只补发一次
+				//   settingsreplay=poll        每轮都补发（排查用）
+				//   settingsreplay=off         关闭
+				// ==========================================================
+				string replayMode = FriendOpt("settingsreplay", "poll").Trim().ToLowerInvariant();
+				if (replayMode == "poll")
+				{
+					ReplayServerSettings(stream, link, db, session, "poll", 1500);
+				}
+				else if (replayMode == "once" && !session.SettingsReplayed)
+				{
+					ReplayServerSettings(stream, link, db, session, "once", 0);
+				}
 				if (selfFarm > 0)
 				{
 					Send(stream, link, FarmInfo(selfFarm, FarmNameOf(selfFarm, name), true));
@@ -6631,9 +6677,16 @@ namespace TalesLand
 				TlLog.Warn("farm name missing for " + unique + " -> '" + farmName + "'");
 			}
 			bool isPublic = FarmPublicOf(unique);
+			// v68-solid + 诊断探针（只记日志，不改任何下发内容）：
+			// 客户端 0x8059E2 的隐藏分支测的是 myFarm+0x10（农场名 std::string）是否为空，
+			// 为空就直接跳 0x805A02 -> FarmTicketBuy.gui。名字一旦在链路上丢了，
+			// 光看 a/b 两个期限是查不出来的，所以这里把名字本身和长度一起打出来。
 			TlLog.Info("farm period farm=" + unique
 				+ " a=" + periodA + " b=" + periodB
-				+ " days=" + FarmDays());
+				+ " days=" + FarmDays()
+				+ " nameLen=" + (farmName == null ? -1 : farmName.Length)
+				+ " name='" + (farmName ?? "<null>") + "'"
+				+ " public=" + (isPublic ? 1 : 0));
 			// Ansi (Big5) instead of String (Latin1): the farm name is the same
 			// kind of text as a nickname, and a CJK farm name used to arrive as
 			// question marks. Both writers emit the same u32 length prefix, so
@@ -7449,6 +7502,48 @@ namespace TalesLand
 				+ " keys=[" + string.Join(",", rows.ConvertAll(
 					delegate(KeyValuePair<string, string> kv) { return kv.Key + "=" + kv.Value; }).ToArray()) + "]");
 			return w.Payload();
+		}
+
+		/// <summary>
+		/// 补发 SERVER_SETTING_INFO。
+		///
+		/// 为什么需要补发（2026-11-29 反汇编定案）：
+		///   0x805720 (CEnterFarm::OnMyFarmJoin) 的第 3 道门是
+		///     0x80599D  ebx = atoi(0x93D7A0("CheckFarmPeirod", "1"))
+		///     0x8059CA  test ebx,ebx
+		///     0x8059CE  je   0x805A55     <- ebx==0 直接进农场，不读 myFarm
+		///   也就是说 **只有 CheckFarmPeirod==0 才会跳过后面那段 myFarm 检查**。
+		///
+		///   ebx!=0 时会继续走 0x8059D4：先看 myFarm+0x10（农场名 std::string）
+		///   是否 empty()，再拿 myFarm+0x48 和 now 做 64 位减法。而 myFarm 是
+		///   大厅里的单例（singleton+0xA8D8），离开农场房间之后会被客户端清空；
+		///   农场窗口里显示的名字/日期是**构造那一刻的快照**（0x80508C 用
+		///   0x59A510 把整个结构拷进 window+0x40），所以窗口看着正常，
+		///   点按钮时读单例却是空的 -> 0x805A02 -> 0x804B10 ->
+		///   gui\Farm\FarmTicketBuy.gui（本版本 pkg 里没有这个文件）-> 报错。
+		///
+		///   这就是「打了 je->jmp 补丁就正常、原版就报错」的唯一原因：
+		///   补丁等于强行让 ebx==0。
+		///
+		/// 所以服务端能做的只有一件事：让客户端那张 map 里真的有
+		/// CheckFarmPeirod=0。登录时发过一次不够 —— 频道切换/重进大厅都会
+		/// 让客户端重建这张 map，于是这里按秒级节流反复补发。
+		/// </summary>
+		private static void ReplayServerSettings(NetworkStream stream, TlLink link, TlDb db, Session session, string reason, int minGapMs)
+		{
+			if (stream == null || link == null || db == null || session == null)
+			{
+				return;
+			}
+			if (minGapMs > 0 && session.SettingsReplayAt != DateTime.MinValue
+				&& (DateTime.UtcNow - session.SettingsReplayAt).TotalMilliseconds < minGapMs)
+			{
+				return;
+			}
+			session.SettingsReplayed = true;
+			session.SettingsReplayAt = DateTime.UtcNow;
+			Send(stream, link, ServerSettings(db));
+			TlLog.Info("server settings replayed (" + reason + ")");
 		}
 
 		private static void SendServerTime(NetworkStream stream, TlLink link, Session session, TlDb db, bool withSeed)
