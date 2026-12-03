@@ -6,6 +6,13 @@ using MySql.Data.MySqlClient;
 
 namespace TalesLand
 {
+	internal sealed class TlQuestState
+	{
+		public int QuestNum;
+		public int QuestType;
+		public bool Completed;
+	}
+
 	public sealed class TlItem
 	{
 		public int ItemNum;
@@ -102,6 +109,11 @@ namespace TalesLand
 		private readonly Dictionary<int, List<TlCapsulePrize>> _capsule = new Dictionary<int, List<TlCapsulePrize>>();
 		private readonly Dictionary<int, HashSet<int>> _licenseMissions = new Dictionary<int, HashSet<int>>();
 
+		// condType=22 rows from questcond.csv: the quest completes when the player
+		// HOLDS the item named in goalPoint. The server never seeded these items,
+		// so 165 completion conditions were permanently unsatisfiable.
+		private readonly Dictionary<int, List<int>> _questHoldItems = new Dictionary<int, List<int>>();
+
 		public List<KeyValuePair<string, string>> ClientSettings = new List<KeyValuePair<string, string>>();
 
 		public TlDb(string connectionString)
@@ -112,9 +124,123 @@ namespace TalesLand
 			LoadStep("settingcapsulemachineitemlist", LoadCapsule);
 			LoadStep("tblserversettinginfo", LoadSettings);
 			LoadStep("tblgamelicenseinfo", LoadLicenses);
+			LoadQuestConditions();
 			TlLog.Info("talesland_db creatable=" + _creatable.Count + " avatar rows=" + _catalogue.Count
 				+ " capsule machines=" + _capsule.Count + " settings=" + ClientSettings.Count
-				+ " licenses=" + _licenseMissions.Count);
+				+ " licenses=" + _licenseMissions.Count
+				+ " holdItemQuests=" + _questHoldItems.Count);
+		}
+
+		// questcond.csv lives next to AgentServer.exe. Columns:
+		//   questNum, kind(1=open,2=complete), condNum, goalPoint, condType, operatorType
+		// Only condType=22 matters here: goalPoint is an item number the player must
+		// physically own. kind=2 only, because a "have" condition is a completion test.
+		//
+		// The file is also committed under database/, so a fresh checkout works
+		// without copying it by hand. Search order: exe dir, then database/ next
+		// to it, then the repo layout.
+		private void LoadQuestConditions()
+		{
+			string dir = System.IO.Path.GetDirectoryName(
+				System.Reflection.Assembly.GetEntryAssembly().Location) ?? ".";
+			string[] candidates = new string[]
+			{
+				System.IO.Path.Combine(dir, "questcond.csv"),
+				System.IO.Path.Combine(dir, "database", "questcond.csv"),
+				System.IO.Path.Combine(dir, "..", "database", "questcond.csv"),
+				System.IO.Path.Combine(dir, "..", "..", "database", "questcond.csv")
+			};
+			string path = null;
+			foreach (string candidate in candidates)
+			{
+				if (System.IO.File.Exists(candidate))
+				{
+					path = candidate;
+					break;
+				}
+			}
+			if (path == null)
+			{
+				TlLog.Warn("questcond.csv not found (searched exe dir and database/), quest hold-item seeding disabled");
+				return;
+			}
+			TlLog.Info("questcond.csv source=" + System.IO.Path.GetFullPath(path));
+			int rows = 0;
+			foreach (string raw in System.IO.File.ReadAllLines(path))
+			{
+				string line = raw.Trim();
+				if (line.Length == 0 || line[0] == '#')
+				{
+					continue;
+				}
+				string[] f = line.Split(',');
+				if (f.Length < 5)
+				{
+					continue;
+				}
+				int quest, kind, goal, condType;
+				if (!int.TryParse(f[0].Trim(), out quest) || !int.TryParse(f[1].Trim(), out kind)
+					|| !int.TryParse(f[3].Trim(), out goal) || !int.TryParse(f[4].Trim(), out condType))
+				{
+					continue;
+				}
+				if (kind != 2 || condType != 22 || quest <= 0 || goal <= 0)
+				{
+					continue;
+				}
+				List<int> items;
+				if (!_questHoldItems.TryGetValue(quest, out items))
+				{
+					items = new List<int>();
+					_questHoldItems[quest] = items;
+				}
+				if (!items.Contains(goal))
+				{
+					items.Add(goal);
+				}
+				rows++;
+			}
+			TlLog.Info("questcond.csv condType=22 rows=" + rows + " quests=" + _questHoldItems.Count);
+		}
+
+		public List<int> HoldItemsFor(int questNum)
+		{
+			List<int> items;
+			return _questHoldItems.TryGetValue(questNum, out items) ? items : new List<int>();
+		}
+
+		// Quests accepted before this build have fdState=0 but no seeded item, so
+		// StartQuest will never run for them again. Top up on login: only rows the
+		// player still has open, and only items they do not already own.
+		public int EnsureQuestHoldItems(int userNum)
+		{
+			if (userNum <= 0 || _questHoldItems.Count == 0) return 0;
+			int seeded = 0;
+			List<int> open = new List<int>();
+			foreach (TlQuestState row in QuestStates(userNum))
+			{
+				if (!row.Completed) open.Add(row.QuestNum);
+			}
+			if (open.Count == 0) return 0;
+			using (MySqlConnection c = Open())
+			using (MySqlTransaction tx = c.BeginTransaction())
+			{
+				foreach (int questNum in open)
+				{
+					foreach (int itemNum in HoldItemsFor(questNum))
+					{
+						if (OwnedItemCount(userNum, itemNum) > 0) continue;
+						TlCatalogueItem desc = FindItem(itemNum);
+						if (desc == null) continue;
+						int days = desc.LeaseDays > 0 ? desc.LeaseDays : 36500;
+						StoreOwned(c, tx, userNum, itemNum, desc.FdCharacter, days);
+						seeded++;
+						TlLog.Info("quest hold item topped up user=" + userNum + " quest=" + questNum + " item=" + itemNum);
+					}
+				}
+				tx.Commit();
+			}
+			return seeded;
 		}
 
 		private static void LoadStep(string table, Action load)
@@ -804,11 +930,29 @@ namespace TalesLand
 			return items;
 		}
 
+		internal int OwnedItemCount(int userNum, int itemNum)
+		{
+			if (userNum <= 0 || itemNum <= 0) return 0;
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT fdCount FROM tblavatarusercharacter WHERE fdUserNum=@u AND fdItemDescNum=@n " +
+				"AND fdCount>0 AND (fdExpireDateTime IS NULL OR fdExpireDateTime>NOW())", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				cmd.Parameters.AddWithValue("@n", itemNum);
+				object value = cmd.ExecuteScalar();
+				return value == null || value == DBNull.Value ? 0 : Convert.ToInt32(value);
+			}
+		}
+
 		public List<KeyValuePair<int, int>> CardCounts(int userNum)
 		{
 			List<KeyValuePair<int, int>> cards = new List<KeyValuePair<int, int>>();
 			using (MySqlConnection c = Open())
 			using (MySqlCommand cmd = new MySqlCommand(
+				// V68 behaviour, verified working: kind-5 reads tblavataruser and
+				// deliberately excludes character cards. Both tables hold identical
+				// rows today, so this is kept as-is to avoid another regression.
 				"SELECT u.fdItemDescNum, u.fdCount FROM tblavataruser u " +
 				"JOIN tblavataritemdesc d ON d.fdItemNum=u.fdItemDescNum " +
 				"WHERE u.fdUserNum=@u AND d.fdType=1 AND d.fdItemCategory<>1001 AND u.fdCount>0 " +
@@ -837,7 +981,7 @@ namespace TalesLand
 		// ★ 表是幂等建的（CREATE TABLE IF NOT EXISTS），不用手工跑 SQL。
 		//   命名沿用本库习惯：用户数据表 tbl 前缀、字段 fd 前缀。
 		//
-		// ★ fdState 语义：1 = 已完成（当前只用到这个）。
+		// fdState: 0 = 已接取，1 = 已完成。
 		//   留一列 fdCompleteDateTime 方便以后查「什么时候完成的」。
 		// ==================================================================
 		public void EnsureQuestSchema()
@@ -891,8 +1035,121 @@ namespace TalesLand
 			return ids;
 		}
 
-		// 记一条完成。返回 true = 这次是新插入（之前没记过）。
-		// 用 INSERT IGNORE 靠 affected-rows 判断，避免「先查后写」的竞态。
+		internal List<TlQuestState> QuestStates(int userNum)
+		{
+			List<TlQuestState> rows = new List<TlQuestState>();
+			if (userNum <= 0) return rows;
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT q.fdQuestNum, q.fdState, COALESCE(MAX(d.fdQuestType),1) FROM tbluserquest q " +
+				"LEFT JOIN essennewquest d ON d.fdQuestNum=q.fdQuestNum WHERE q.fdUserNum=@u " +
+				"GROUP BY q.fdQuestNum,q.fdState ORDER BY q.fdQuestNum", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				using (MySqlDataReader rd = cmd.ExecuteReader())
+				{
+					while (rd.Read())
+					{
+						rows.Add(new TlQuestState { QuestNum = ToInt(rd, 0), Completed = ToInt(rd, 1) >= 1, QuestType = ToInt(rd, 2) });
+					}
+				}
+			}
+			return rows;
+		}
+
+		// Repeated starts resume the stored state, never undo completion.
+		internal int StartQuest(int userNum, int questNum)
+		{
+			if (userNum <= 0 || questNum <= 0) return -1;
+			using (MySqlConnection c = Open())
+			using (MySqlTransaction tx = c.BeginTransaction())
+			{
+				using (MySqlCommand write = new MySqlCommand(
+					"INSERT INTO tbluserquest (fdUserNum,fdQuestNum,fdState,fdCompleteDateTime) " +
+					"SELECT @u,@q,0,NULL FROM DUAL WHERE EXISTS (SELECT 1 FROM essennewquest WHERE fdQuestNum=@q) " +
+					"ON DUPLICATE KEY UPDATE fdState=tbluserquest.fdState", c, tx))
+				{
+					write.Parameters.AddWithValue("@u", userNum);
+					write.Parameters.AddWithValue("@q", questNum);
+					write.ExecuteNonQuery();
+				}
+				int state;
+				using (MySqlCommand read = new MySqlCommand(
+					"SELECT fdState FROM tbluserquest WHERE fdUserNum=@u AND fdQuestNum=@q FOR UPDATE", c, tx))
+				{
+					read.Parameters.AddWithValue("@u", userNum);
+					read.Parameters.AddWithValue("@q", questNum);
+					object value = read.ExecuteScalar();
+					state = value == null || value == DBNull.Value ? -1 : Convert.ToInt32(value);
+				}
+				if (state == 0)
+				{
+					// condType=22 quests complete by HOLDING an item, and the client
+					// never reports porting it in. Seed the required items when the
+					// quest is accepted, so the condition is satisfiable and survives
+					// a relog. Entitlement is the accept row itself, so this runs once.
+					foreach (int itemNum in HoldItemsFor(questNum))
+					{
+						TlCatalogueItem desc = FindItem(itemNum);
+						if (desc == null)
+						{
+							TlLog.Warn("quest " + questNum + " hold item " + itemNum + " missing in tblavataritemdesc");
+							continue;
+						}
+						int days = desc.LeaseDays > 0 ? desc.LeaseDays : 36500;
+						StoreOwned(c, tx, userNum, itemNum, desc.FdCharacter, days);
+						TlLog.Info("quest hold item seeded user=" + userNum + " quest=" + questNum
+							+ " item=" + itemNum);
+					}
+				}
+				tx.Commit();
+				return state;
+			}
+		}
+
+		internal int FinishAcceptedQuest(int userNum, int questNum)
+		{
+			if (userNum <= 0 || questNum <= 0) return -1;
+			using (MySqlConnection c = Open())
+			using (MySqlTransaction tx = c.BeginTransaction())
+			{
+				int state;
+				using (MySqlCommand read = new MySqlCommand(
+					"SELECT fdState FROM tbluserquest WHERE fdUserNum=@u AND fdQuestNum=@q FOR UPDATE", c, tx))
+				{
+					read.Parameters.AddWithValue("@u", userNum);
+					read.Parameters.AddWithValue("@q", questNum);
+					object value = read.ExecuteScalar();
+					state = value == null || value == DBNull.Value ? -1 : Convert.ToInt32(value);
+				}
+				if (state == 0)
+				{
+					using (MySqlCommand write = new MySqlCommand(
+						"UPDATE tbluserquest SET fdState=1, fdCompleteDateTime=NOW() WHERE fdUserNum=@u AND fdQuestNum=@q AND fdState=0", c, tx))
+					{
+						write.Parameters.AddWithValue("@u", userNum);
+						write.Parameters.AddWithValue("@q", questNum);
+						write.ExecuteNonQuery();
+					}
+				}
+				tx.Commit();
+				return state;
+			}
+		}
+
+		// ==================================================================
+		// FROZEN v79 -- quest completion.
+		//
+		// V68 used INSERT IGNORE here. StartQuest writes (user,quest) with
+		// fdState=0 the moment a player accepts, so the later INSERT IGNORE for
+		// the same key was silently discarded and fdState never left 0. The
+		// quest looked "in progress" forever and reset on every relog.
+		//
+		// FinishAcceptedQuest advances an existing fdState=0 row in a
+		// transaction. This method is only for the V68 book unlock and the
+		// legacy ini migration, which may need a completion row without an
+		// accept row first; it preserves the original completion timestamp.
+		// ==================================================================
 		public bool CompleteQuest(int userNum, int questNum)
 		{
 			if (userNum <= 0 || questNum <= 0)
@@ -901,8 +1158,9 @@ namespace TalesLand
 			}
 			using (MySqlConnection c = Open())
 			using (MySqlCommand cmd = new MySqlCommand(
-				"INSERT IGNORE INTO `tbluserquest` (`fdUserNum`,`fdQuestNum`,`fdState`,`fdCompleteDateTime`) " +
-				"VALUES (@u,@q,1,NOW())", c))
+				"INSERT INTO tbluserquest (fdUserNum,fdQuestNum,fdState,fdCompleteDateTime) VALUES (@u,@q,1,NOW()) " +
+				"ON DUPLICATE KEY UPDATE fdCompleteDateTime=IF(fdState<1,VALUES(fdCompleteDateTime),fdCompleteDateTime), " +
+				"fdState=GREATEST(fdState,1)", c))
 			{
 				cmd.Parameters.AddWithValue("@u", userNum);
 				cmd.Parameters.AddWithValue("@q", questNum);
@@ -1262,7 +1520,7 @@ namespace TalesLand
 			using (MySqlTransaction tx = c.BeginTransaction())
 			{
 				using (MySqlCommand owned = new MySqlCommand(
-					"SELECT IFNULL(MAX(fdCount),0) FROM tblavataruser WHERE fdUserNum=@u AND fdItemDescNum=@n", c, tx))
+					"SELECT COALESCE(MAX(fdCount),0) FROM tblavatarusercharacter WHERE fdUserNum=@u AND fdItemDescNum=@n", c, tx))
 				{
 					owned.Parameters.AddWithValue("@u", userNum);
 					owned.Parameters.AddWithValue("@n", result);
@@ -1309,7 +1567,7 @@ namespace TalesLand
 				return true;
 			}
 			using (MySqlCommand au = new MySqlCommand(
-				"UPDATE tblavataruser SET fdCount=fdCount-@c WHERE fdUserNum=@u AND fdItemDescNum=@n AND fdCount>=@c", c, tx))
+				"UPDATE tblavatarusercharacter SET fdCount=fdCount-@c WHERE fdUserNum=@u AND fdItemDescNum=@n AND fdCount>=@c", c, tx))
 			{
 				au.Parameters.AddWithValue("@c", count);
 				au.Parameters.AddWithValue("@u", userNum);
@@ -1320,9 +1578,9 @@ namespace TalesLand
 				}
 			}
 			using (MySqlCommand ch = new MySqlCommand(
-				"UPDATE tblavatarusercharacter SET fdCount=fdCount-@c WHERE fdUserNum=@u AND fdItemDescNum=@n AND fdCount>=@c", c, tx))
+				"UPDATE tblavataruser m JOIN tblavatarusercharacter o ON o.fdUserNum=m.fdUserNum AND o.fdItemDescNum=m.fdItemDescNum " +
+				"SET m.fdCount=o.fdCount WHERE m.fdUserNum=@u AND m.fdItemDescNum=@n", c, tx))
 			{
-				ch.Parameters.AddWithValue("@c", count);
 				ch.Parameters.AddWithValue("@u", userNum);
 				ch.Parameters.AddWithValue("@n", itemNum);
 				ch.ExecuteNonQuery();
@@ -1665,39 +1923,38 @@ namespace TalesLand
 			return rows;
 		}
 
-		public TlGift FindGift(int userNum, int giftId)
+		public int AcceptGift(int userNum, int giftId)
 		{
-			if (userNum <= 0 || giftId <= 0)
-			{
-				return null;
-			}
+			if (userNum <= 0 || giftId <= 0) return 0;
 			using (MySqlConnection c = Open())
-			using (MySqlCommand cmd = new MySqlCommand(
-				"SELECT fdNum, fdSendNickname, fdGiftItemDescNum, fdSendDateTime, IFNULL(fdMemo,'') " +
-				"FROM tblgift WHERE fdNum=@n AND fdReceiveUserNum=@u AND (fdExpireDate IS NULL OR fdExpireDate > NOW())", c))
+			using (MySqlTransaction tx = c.BeginTransaction())
 			{
-				cmd.Parameters.AddWithValue("@n", giftId);
-				cmd.Parameters.AddWithValue("@u", userNum);
-				using (MySqlDataReader rd = cmd.ExecuteReader())
+				int itemNum;
+				using (MySqlCommand read = new MySqlCommand(
+					"SELECT fdGiftItemDescNum FROM tblgift WHERE fdNum=@n AND fdReceiveUserNum=@u " +
+					"AND (fdExpireDate IS NULL OR fdExpireDate>NOW()) FOR UPDATE", c, tx))
 				{
-					if (!rd.Read())
-					{
-						return null;
-					}
-					return ReadGift(rd);
+					read.Parameters.AddWithValue("@n", giftId);
+					read.Parameters.AddWithValue("@u", userNum);
+					object value = read.ExecuteScalar();
+					if (value == null || value == DBNull.Value) return 0;
+					itemNum = Convert.ToInt32(value);
 				}
-			}
-		}
-
-		public void DeleteGift(int userNum, int giftId)
-		{
-			using (MySqlConnection c = Open())
-			using (MySqlCommand cmd = new MySqlCommand(
-				"DELETE FROM tblgift WHERE fdNum=@n AND fdReceiveUserNum=@u", c))
-			{
-				cmd.Parameters.AddWithValue("@n", giftId);
-				cmd.Parameters.AddWithValue("@u", userNum);
-				cmd.ExecuteNonQuery();
+				TlCatalogueItem ticket = FindItem(itemNum);
+				TlCatalogueItem wear = FindItem(GiftShownItem(itemNum)) ?? ticket;
+				if (wear == null) return 0;
+				int stored = wear.ItemNum;
+				int days = stored != itemNum ? ticket.LeaseDays : 30;
+				StoreOwned(c, tx, userNum, stored, wear.FdCharacter, days);
+				using (MySqlCommand delete = new MySqlCommand(
+					"DELETE FROM tblgift WHERE fdNum=@n AND fdReceiveUserNum=@u", c, tx))
+				{
+					delete.Parameters.AddWithValue("@n", giftId);
+					delete.Parameters.AddWithValue("@u", userNum);
+					if (delete.ExecuteNonQuery() != 1) return 0;
+				}
+				tx.Commit();
+				return stored;
 			}
 		}
 
@@ -1747,29 +2004,49 @@ namespace TalesLand
 			}
 		}
 
+		// ==================================================================
+		// FROZEN v79 -- the single write path for owned items.
+		//
+		// tblavatarusercharacter is the canonical owners table: LoadItems() reads
+		// it on every login, so anything written only to tblavataruser disappears
+		// from the room inventory the moment the client relogs. V68 wrote both
+		// tables separately, which is how grants could land in one and not the
+		// other. This method now writes the canonical row first and copies it into
+		// tblavataruser as a mirror, inside the caller's transaction.
+		//
+		// ★ Never grant by writing tblavataruser alone.
+		// ★ Never treat an opcode-260 catalogue read as a grant: that handler runs
+		//   during login and quest-condition checks, so granting there would hand
+		//   out items on every relog.
+		// ==================================================================
 		private static void StoreOwned(MySqlConnection c, MySqlTransaction tx, int userNum, int itemNum, int character, int days)
 		{
-			using (MySqlCommand au = new MySqlCommand(
-				"INSERT INTO tblavataruser (fdUserNum, fdItemDescNum, fdCharacter, fdCount, fdUsing, fdGotDateTime, fdExpireDateTime) " +
+			// The inventory key lacks an auto-increment column, so this upsert also
+			// serializes grants for the same owner/item until the mirror is written.
+			using (MySqlCommand owned = new MySqlCommand(
+				"INSERT INTO tblavatarusercharacter (fdUserNum,fdItemDescNum,fdCharacter,fdCount,fdUsing,fdGotDateTime,fdExpireDateTime) " +
 				"VALUES (@u,@n,@ch,1,0,NOW(),DATE_ADD(NOW(), INTERVAL @d DAY)) " +
-				"ON DUPLICATE KEY UPDATE fdCount=fdCount+1, fdExpireDateTime=DATE_ADD(NOW(), INTERVAL @d DAY)", c, tx))
+				"ON DUPLICATE KEY UPDATE fdExpireDateTime=IF(fdExpireDateTime IS NULL AND fdCount>0,NULL,VALUES(fdExpireDateTime)), " +
+				"fdCount=fdCount+1", c, tx))
 			{
-				au.Parameters.AddWithValue("@u", userNum);
-				au.Parameters.AddWithValue("@n", itemNum);
-				au.Parameters.AddWithValue("@ch", character);
-				au.Parameters.AddWithValue("@d", days);
-				au.ExecuteNonQuery();
+				owned.Parameters.AddWithValue("@u", userNum);
+				owned.Parameters.AddWithValue("@n", itemNum);
+				owned.Parameters.AddWithValue("@ch", character);
+				owned.Parameters.AddWithValue("@d", days);
+				owned.ExecuteNonQuery();
 			}
-			using (MySqlCommand ii = new MySqlCommand(
-				"INSERT INTO tblavatarusercharacter (fdUserNum, fdItemDescNum, fdCharacter, fdCount, fdUsing, fdGotDateTime, fdExpireDateTime) " +
-				"VALUES (@u,@n,@ch,1,0,NOW(),DATE_ADD(NOW(), INTERVAL @d DAY)) " +
-				"ON DUPLICATE KEY UPDATE fdCount=fdCount+1, fdExpireDateTime=DATE_ADD(NOW(), INTERVAL @d DAY)", c, tx))
+			// Synchronize the compatibility table from the canonical ownership row.
+			// The mirror has a secondary UNIQUE key on (fdUserNum, fdItemDescNum).
+			using (MySqlCommand mirror = new MySqlCommand(
+				"INSERT INTO tblavataruser (fdUserNum,fdItemDescNum,fdCharacter,fdCount,fdUsing,fdGotDateTime,fdExpireDateTime) " +
+				"SELECT o.fdUserNum,o.fdItemDescNum,o.fdCharacter,o.fdCount,o.fdUsing,o.fdGotDateTime,o.fdExpireDateTime FROM tblavatarusercharacter o " +
+				"WHERE o.fdUserNum=@u AND o.fdItemDescNum=@n ON DUPLICATE KEY UPDATE " +
+				"fdCharacter=VALUES(fdCharacter),fdCount=VALUES(fdCount),fdUsing=VALUES(fdUsing)," +
+				"fdGotDateTime=VALUES(fdGotDateTime),fdExpireDateTime=VALUES(fdExpireDateTime)", c, tx))
 			{
-				ii.Parameters.AddWithValue("@u", userNum);
-				ii.Parameters.AddWithValue("@n", itemNum);
-				ii.Parameters.AddWithValue("@ch", character);
-				ii.Parameters.AddWithValue("@d", days);
-				ii.ExecuteNonQuery();
+				mirror.Parameters.AddWithValue("@u", userNum);
+				mirror.Parameters.AddWithValue("@n", itemNum);
+				mirror.ExecuteNonQuery();
 			}
 		}
 

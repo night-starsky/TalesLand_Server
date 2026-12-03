@@ -481,7 +481,6 @@ namespace TalesLand
 		{
 			(int)TlAgentPacket.CHAOS_CHANNEL_GET_ALL_USER_POINT_INFO_REQ, (int)TlAgentPacket.CHAOS_CHANNEL_GET_ALL_USER_POINT_INFO_OK,
 			(int)TlAgentPacket.GET_QUEST_STATE_EX_REQ, (int)TlAgentPacket.GET_QUEST_STATE_EX_OK,
-			(int)TlAgentPacket.GET_NEW_QUEST_STATE_REQ, (int)TlAgentPacket.GET_NEW_QUEST_STATE_OK,
 			(int)TlAgentPacket.CHALLENGE_SUBJECT_INFO_REQ, (int)TlAgentPacket.CHALLENGE_SUBJECT_INFO_ACK,
 			// MY_FARM_COLLECTION_LIST_REQ/OK used to live here (bare U32 0).
 			// v32 gives it a real handler -- see FarmCollectionBody.
@@ -544,6 +543,7 @@ namespace TalesLand
 			// 门禁位是客户端进程内存里的东西，进程一退就清零，所以必须每次
 			// 登录重新发一次；用 Session 字段做粒度，而不是按账号落盘。
 			public bool BookRewardSent;
+			public int QuestStateRestoredFor;
 		}
 
 		private static void Run(NetworkStream stream, string remote, TlDb db)
@@ -1965,6 +1965,21 @@ namespace TalesLand
 				string name = me != null && !string.IsNullOrEmpty(me.Nickname) ? me.Nickname : user;
 				MarkOnline(session, stream, (int)auth, name);
 				TlLog.Info("enter world user=" + name + " set=" + setNum);
+				// Top up hold-item quests here, but do NOT push quest state.
+				//
+				// ENTER_WORLD fires before the client has built its quest manager.
+				// A 344/362 sent this early is parsed into nothing, and setting
+				// QuestStateRestoredFor here also blocked the real restore: the
+				// client's own 343 (GET_QUEST_INFO_EX_REQ) then hit the
+				// already-restored guard and got no reply at all. Live logs showed
+				// only "via=enterworld" and never "via=343".
+				//
+				// So: seed items now, leave the state packets to 343.
+				if ((int)auth > 0)
+				{
+					int topped = db.EnsureQuestHoldItems((int)auth);
+					if (topped > 0) TlLog.Info("quest hold items topped up user=" + (int)auth + " count=" + topped);
+				}
 				SendServerTime(stream, link, session, db, false);
 				int farmId = session.AccountId ?? 1;
 				// silent = true on purpose. This push exists so the client has a
@@ -2018,7 +2033,10 @@ namespace TalesLand
 				{
 					foreach (TlItem it in me.Items)
 					{
-						bool inBucket = it.FdCharacter == avatar || it.FdCharacter == 0;
+						// avatar=0 is a wildcard ("every avatar"), not "avatar number 0".
+						// V68 matched it exactly, so the login-time query returned zero
+						// rows and the room inventory rendered empty.
+						bool inBucket = avatar <= 0 || it.FdCharacter == avatar || it.FdCharacter == 0;
 						bool categoryOk = category < 0 || category == 8888 || it.FdPosition == category;
 						if (inBucket && categoryOk)
 						{
@@ -2027,6 +2045,8 @@ namespace TalesLand
 					}
 				}
 				Send(stream, link, ItemList(session, avatar, items));
+				TlLog.Info("inventory restore user=" + (session.AccountId ?? 0) + " avatar=" + avatar
+					+ " category=" + category + " sent=" + items.Count);
 				return;
 			}
 			if (op == (int)TlAgentPacket.GET_USER_PROFILE_REQ)
@@ -2106,6 +2126,13 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.UNK_199)
 			{
 				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_200).U16(0).Payload());
+				return;
+			}
+			if (op == (int)TlAgentPacket.GET_NEW_QUEST_STATE_REQ)
+			{
+				List<TlQuestState> rows = db.QuestStates(session.AccountId ?? 0);
+				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_STATE_OK)
+					.Bytes(QuestStateBody(rows, false)).Payload());
 				return;
 			}
 			if (op == (int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_REQ)
@@ -2212,8 +2239,20 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.START_NEW_QUEST_REQ)
 			{
 				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
-				TlLog.Info("start quest " + quest);
+				int userNum = session.AccountId ?? 0;
+				int state = db.StartQuest(userNum, quest);
+				if (state < 0)
+				{
+					// 372 is START_NEW_QUEST_FAILED: the client removes the row.
+					// Only send it when the quest does not exist in essennewquest.
+					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_FAILED).U32(quest).Payload());
+					TlLog.Warn("quest start rejected user=" + userNum + " quest=" + quest);
+					return;
+				}
+				// 371 = START_NEW_QUEST_OK. state==1 means it was already completed;
+				// echo the same OK so the client keeps its row instead of clearing it.
 				Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32(quest).Payload());
+				TlLog.Info("quest start stored user=" + userNum + " quest=" + quest + " state=" + state);
 				return;
 			}
 			if (op == (int)TlAgentPacket.INDIVIDUAL_RECORD_GET_REQ)
@@ -2295,6 +2334,8 @@ namespace TalesLand
 			{
 				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
 				TlLog.Info("quest condition " + quest);
+				// 377 answers the condition check. Do not fabricate accumulable
+				// points here: 366 is the FAILED variant of that packet.
 				Send(stream, link, new TlWriter((int)TlAgentPacket.UNK_377).U32(quest).Payload());
 				return;
 			}
@@ -2328,7 +2369,8 @@ namespace TalesLand
 					byte[] id = BitConverter.GetBytes(granted);
 					Buffer.BlockCopy(id, 0, rows[i], 0, 4);
 					TlCatalogueItem wear = db.FindItem(granted);
-					TlLog.Info("shop buy item " + ticket + " -> " + granted + " days=" + days + " tr=" + money + " cash=" + cash);
+					TlLog.Info("inventory committed source=shop user=" + userNum + " item=" + granted + " requested=" + ticket
+					+ " days=" + days + " tr=" + money + " cash=" + cash);
 					if (days > 0)
 					{
 						Send(stream, link, ItemRecord(261, wear, granted, ItemDeadline(session, days), false));
@@ -2472,8 +2514,16 @@ namespace TalesLand
 				int shown = desc != null && desc.GrantItemNum > 0 ? desc.GrantItemNum : item;
 				TlCatalogueItem wear = db.FindItem(shown) ?? desc;
 				int days = desc != null && desc.LeaseDays > 0 ? desc.LeaseDays : StarterLeaseDays;
+				// Item metadata is queried on login and while evaluating quest conditions.
+				// Do not treat a catalogue read as a grant or refresh ownership dates.
 				Send(stream, link, ItemRecord(261, wear, shown, ItemDeadline(session, days), false));
-				TlLog.Info("item record " + item + " -> " + shown);
+				if (wear != null && (wear.FdPosition == 1040 || wear.FdPosition == 9999))
+				{
+					int owner = session.AccountId ?? 0;
+					TlLog.Info("inventory lookup user=" + owner + " item=" + shown + " owned=" + db.OwnedItemCount(owner, shown)
+						+ " extra=" + reader.PeekHex(16) + " (metadata only)");
+				}
+				else TlLog.Info("item record " + item + " -> " + shown);
 				return;
 			}
 			if (op == 465)
@@ -2515,7 +2565,7 @@ namespace TalesLand
 						mixed.U16(row.Key).U32(row.Value);
 					}
 					Send(stream, link, mixed.Payload());
-					TlLog.Info("alchemist mix " + requested + " -> " + mix.ItemNum + " attrs " + mix.Attrs.Count);
+					TlLog.Info("inventory committed source=alchemy user=" + userNum + " item=" + mix.ItemNum + " recipe=" + requested + " attrs=" + mix.Attrs.Count);
 					return;
 				}
 				int machine;
@@ -2543,6 +2593,7 @@ namespace TalesLand
 				if (session.AccountId != null && listed > 0)
 				{
 					stored = db.Grant(session.AccountId.Value, listed);
+					TlLog.Info("inventory committed source=capsule user=" + session.AccountId.Value + " item=" + stored);
 				}
 				TlCatalogueItem wear = db.FindItem(stored);
 				session.CapsuleItem = listed;
@@ -2593,31 +2644,21 @@ namespace TalesLand
 				// 就是这份「已完成任务」列表；恒回 0 等于告诉客户端
 				// 「你一个任务都没做完」，所以任务 100
 				// 「テイルズブックの支給を受ける」永远不算完成，书也就永远灰色。
-				// 格式：U32 count + count × 24 字节（见 QuestInfoBody 的注释）。
+				// 格式：U32 count + count × 24 字节，详见 QuestStateBody。
+				int questOwner = session.AccountId ?? 0;
+				List<TlQuestState> questRows = db.QuestStates(questOwner);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_QUEST_INFO_EX_OK)
-					.Bytes(QuestInfoBody(session)).Payload());
+					.Bytes(QuestStateBody(questRows, true)).Payload());
+				if (questOwner > 0 && session.QuestStateRestoredFor != questOwner)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_STATE_OK)
+						.Bytes(QuestStateBody(questRows, false)).Payload());
+					session.QuestStateRestoredFor = questOwner;
+					TlLog.Info("quest restore user=" + questOwner + " rows=" + questRows.Count + " via=343");
+				}
 
-				// FROZEN v47 -- 344 之后补发「接取 + 完成」。
-				//
-				// ★ 为什么必须服务端主动推：
-				//   客户端根本没有「主动上报任务完成」的路径。全 exe 里
-				//   push 0x17B(379) 只有 0x59EE5B 一处，而 0x59EE10 这个
-				//   分派函数地址在整个 .text/.rdata 里零引用（死代码）。
-				//   客户端侧 379 永远不会发出来，所以只能服务端替它判定。
-				//
-				// ★ 为什么数据库里没有进度：
-				//   userinfogame 只有 fdExp/fdGameMoney/fdLadderPoint/
-				//   fdAvatarCharacterSettingNum/fdLikeable 五列，全库
-				//   show tables 里也只有 essennewquest* 这些静态配置表，
-				//   没有任何 user quest 进度表 —— 这正是「每次登录任务 100
-				//   都变成可接状态」的根因。
-				//
-				// ★ 顺序：先 371(START_NEW_QUEST_OK) 再 380(COMPLETE_NEW_QUEST_OK)。
-				//   客户端的 380 handler 是 [任务管理器]->vtable[0x1FC](questNum)，
-				//   它会刷新任务管理器并重画右上角书图标。
-				//
-				// FROZEN v54 -- 任务号固定 100，不再从 friendopt.ini 读。
-				// 详见 BookQuestNum 常量处的说明。
+				// Preserve the separate V68 TalesBook unlock path. Ordinary task
+				// accepts and completions are processed by their own request handlers.
 				int bookQuest = BookQuestNum;
 				if (bookQuest > 0)
 				{
@@ -2839,12 +2880,21 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.COMPLETE_NEW_QUEST_REQ)
 			{
 				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
-				// FROZEN v46 / v53 -- 完成的任务必须落库（tbluserquest）。
-				// 客户端回包只带 quest id，服务端不记的话，下一次 344
-				// 刷新就把它当成没做过 —— 这就是童话书「亮一下就灭」的原因。
-				CompleteQuestOf(session.AccountId ?? 0, quest);
+				int userNum = session.AccountId ?? 0;
+				int previous = db.FinishAcceptedQuest(userNum, quest);
+				if (previous < 0)
+				{
+					// 381 = COMPLETE_NEW_QUEST_FAILED. Never claim success for a
+					// quest the client never accepted, or it will drop the row.
+					Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_FAILED).U32(quest).Payload());
+					TlLog.Warn("quest completion without a stored accept user=" + userNum + " quest=" + quest);
+					return;
+				}
+				// 380 = COMPLETE_NEW_QUEST_OK. Send it on duplicates too: the client
+				// uses it to refresh the manager and repaint the book icon, and a
+				// silent second completion leaves the UI stuck on "in progress".
 				Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32(quest).Payload());
-				TlLog.Info("complete quest " + quest);
+				TlLog.Info("quest completion user=" + userNum + " quest=" + quest + " changed=" + (previous == 0));
 				return;
 			}
 			if (op == 85)
@@ -2870,22 +2920,21 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.SHOP_ACCEPT_GIFT_REQ)
 			{
 				int giftId = reader.Remaining >= 4 ? (int)reader.U32() : 0;
-				TlGift gift = db.FindGift(session.AccountId ?? 0, giftId);
-				if (gift == null)
+				int userNum = session.AccountId ?? 0;
+				int stored = db.AcceptGift(userNum, giftId);
+				if (stored <= 0)
 				{
 					Send(stream, link, new TlWriter((int)TlAgentPacket.SHOP_ACCEPT_GIFT_ACK).U32(1).Payload());
-					TlLog.Info("gift accept " + giftId + " -> missing");
+					TlLog.Info("gift accept " + giftId + " -> missing or invalid");
 					return;
 				}
-				int stored = db.Grant(session.AccountId.Value, gift.ItemNum);
-				db.DeleteGift(session.AccountId.Value, gift.Id);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.SHOP_ACCEPT_GIFT_ACK).U32(0).U32((uint)stored).Payload());
 				TlCatalogueItem wear = db.FindItem(stored);
 				TlCharacter wearer = Current(db, session);
 				int closet = wear != null && wear.FdCharacter != 0 ? wear.FdCharacter : (wearer != null ? wearer.ModelId : 0);
 				int days = wear != null && wear.LeaseDays > 0 ? wear.LeaseDays : StarterLeaseDays;
 				Send(stream, link, ItemRecord(261, wear, stored, ItemDeadline(session, days), false, closet));
-				TlLog.Info("gift accept " + gift.Id + " item " + gift.ItemNum + " -> " + stored);
+				TlLog.Info("inventory committed source=gift user=" + userNum + " item=" + stored + " gift=" + giftId);
 				return;
 			}
 			if (op == (int)TlAgentPacket.UNK_323)
@@ -5311,34 +5360,50 @@ namespace TalesLand
 				+ " body=" + BitConverter.ToString(rewardBody).Replace("-", ""));
 		}
 
-		// 344 body. See the block comment above for the layout.
-		//
-		// ★ FROZEN v54 -- 固定回「任务 100，state=2（已完成）」一行。
-		//
-		//   v46..v53 这里有 questinfo=off/all/<n> 三种模式，现在全部收掉：
-		//   - off 是「关掉功能」的开关，误配就整条功能消失，不留；
-		//   - all 会把 DB 里所有已完成任务都报给客户端，但客户端这份列表的
-		//     唯一用途就是判断书任务做没做，多报反而可能让它多刷任务行。
-		//   所以行为固定成「恒报 100 已完成」，跟 v52 验证通过的完全一致。
-		//
-		//   ★ 注意：这份回包是「宣称」，不等于真的做过。真正的进度在
-		//   tbluserquest，由 CompleteQuestOf 写、CompletedQuestsOf 读；
-		//   371/380 的「首次弹窗」闸门用的就是 DB 里那条记录。
+		// The TalesBook row keeps its fixed position so the V68 unlock check still
+		// finds it, but its state uses the same wire encoding as every other row:
+		// 4 = completed, 1 = accepted. V68 sent 2 here, which the client does not
+		// treat as "done" (v71 corrected this on the quest-state branch).
 		// ==================================================================
-		private static byte[] QuestInfoBody(Session session)
+		// FROZEN v79 -- 344 / 362 quest-state body.
+		//
+		// Wire state encoding, read straight out of the client's own mapper
+		// 0x5C2750 (reached from 0x5C6C00's jump table):
+		//
+		//     wire 1 -> internal 2 = 受注中   (what 372 onRecvStartNewQuestOK writes)
+		//     wire 2 -> internal 4 = 放棄済み (what onRecvGiveUpNewQuestOK writes)
+		//     wire 3 -> internal 3 = ?
+		//     wire 4 -> internal 5 = 完了     (what 380 onRecvCompleteNewQuestOK writes)
+		//     other  -> 0 = 未受注, and the client REMOVES the row
+		//
+		// ★ V68 sent 2 for the book row thinking "2 = completed". That is
+		//   actually 放棄済み, so the client treated the quest as abandoned,
+		//   put it back on the NPC, and auto-issued start quest 1 after every
+		//   login. 4 is the correct "done" value and is used for every row.
+		//
+		// ★ NEVER answer a state restore with opcode 374. Its generated name
+		//   GIVE_UP_NEW_QUEST_OK is accurate: pushing it makes the client pop
+		//   the abandon-quest dialog and drop the row. Verified by live test.
+		//
+		// ★ Do not push this from ENTER_WORLD either. That handler runs before
+		//   the client builds its quest manager, so the packets are parsed into
+		//   nothing, and marking the session restored there also swallowed the
+		//   client's own 343 request. State is delivered on 343 only.
+		// ==================================================================
+		private static byte[] QuestStateBody(List<TlQuestState> rows, bool info)
 		{
-			TlWriter w = TlWriter.Bare(8 + 24);
-			w.U32(1);
-			w.U32((uint)BookQuestNum); // +0x00 questNum   (identity)
-			w.U32(1);                  // +0x04 questType  (1 = 通常, quest 100 is type 1)
-			w.U32(0);                  // +0x08
-			w.U32(2);                  // +0x0C state      (identity; 2 = completed)
-			w.U32(0);                  // +0x10
-			w.U32(0);                  // +0x14
-			TlLog.Info("quest info -> 1 row(s) fixed [" + BookQuestNum + "]"
-				+ " completed=" + (CompletedQuestsOf(session.AccountId ?? 0).Contains(BookQuestNum) ? "yes" : "no"));
+			int count = rows.FindAll(row => row.QuestNum != BookQuestNum).Count + (info ? 1 : 0);
+			TlWriter w = TlWriter.Bare(4 + count * 24).U32(count);
+			if (info) w.U32(BookQuestNum).U32(1).U32(0).U32(4).U32(0).U32(0);
+			foreach (TlQuestState row in rows)
+			{
+				if (row.QuestNum == BookQuestNum) continue;
+				w.U32(row.QuestNum).U32(Math.Max(1, row.QuestType)).U32(0)
+					.U32(row.Completed ? 4 : 1).U32(0).U32(0);
+			}
 			return w.Payload();
 		}
+
 
 		// ------------------------------------------------------------------
 		// Farm profile state.
