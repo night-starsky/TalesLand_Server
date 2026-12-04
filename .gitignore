@@ -19,3 +19,23 @@ _trcap/
 好友功能_逆向笔记.md
 *逆向笔记*
 
+# Runtime logs / saved game state: never publish player data or diagnostics
+Logs/
+*.log
+*.log.*
+friendstate.ini
+farmstate.ini
+farmitems.ini
+bookstate.ini
+hash.ini
+settings.ini
+*.ini.bak_*
+*.exe.bak_*
+
+# OCR / clipboard screenshots used for local debugging
+clipboard-*.png
+clipboard-*.jpg
+QQ_*.png
+QQ_*.jpg
+Clipboard_Screenshot*
+

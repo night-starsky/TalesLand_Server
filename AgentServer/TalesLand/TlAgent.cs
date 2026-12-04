@@ -274,6 +274,33 @@ namespace TalesLand
 		//   （只记日志，不断线、不响应），对客户端零影响。
 		//   枚举 GET_MY_TICKET_INFO_REQ/ACK 保留（opcode 名称表 Name() 要用）。
 		// ==================================================================
+		//
+		// FROZEN v109 -- 接力赛（リレー）模式基础修复（2026-12-05 实测通过）
+		//
+		// 两个修复，都是「服务端以前根本没处理、客户端点了没反应」的问题，
+		// 已从正确客户端 trgame.exe 逆向确认（VA = 0x400000 + 文件偏移）：
+		//
+		// 1) sub 552 / 555 handler（HandleRoom）
+		//    客户端点 TeamA~F / 棒次 / 左右 Wait 发 sub 552（body 1 字节选码），
+		//    点「Team 自動選択」(AutoTeamSelectBtn) 发 sub 555（无 body）。
+		//    以前这两个 opcode 落到 handler 末尾的未处理分支，请求全丢。
+		//    现已实现：回 553 = ROOM_PLAYER_SELECT_RELAY_TEAM {U8 index, U8 value}
+		//    并广播全房。选码表（逆向 send552 函数 0x922410 的 21 处调用点）：
+		//      1/2 = 左/右 wait_btn；3..20 = 6 队 × 3 棒次
+		//      TeamA 3,4,5 / B 6,7,8 / C 9,10,11 / D 12,13,14 / E 15,16,17 / F 18,19,20
+		//    ★ 只有 3..20 才写 Seat.Team；1/2 是 Wait，绝不能当队伍统计。
+		//
+		// 2) sub 575 开始条件（HandleRoom）
+		//    接力赛房间（room.Tread）要求【至少 2 个队伍各满 3 人】才准开始，
+		//    否则回 REUQEST_CANT_START_COUNTING_ACK。
+		//    以前只检查房主，实测 2 人在不同队就能开局（违反接力赛规则）。
+		//    人数按 Seat.Team 分组统计（1..6 = A..F）。
+		//
+		// 已知边界：Seat 没有独立棒次字段，棒次只体现在发给客户端的 value 上；
+		//   真正的接力跑动（交接区、棒次顺序）还要处理
+		//   RELAY_PREPARE_NEXT_RUNNER(1831/1842) 与 BATON_INPUT(446/519)，尚未实现。
+		// 房间队伍状态在内存里，重启服务端会清空，需要重新组队。
+		// ==================================================================
 
 		private const int Seed = 0x5eed1234;
 		private const int FarmMapType = 1;
@@ -4700,6 +4727,51 @@ namespace TalesLand
 					TlLog.Info("room start denied index " + index + " master " + master);
 					return;
 				}
+				// 接力赛（tread）房间：至少 2 个队伍各满 3 人才准开始。
+				// 之前这里只检查房主，两个人分别选不同队伍就能开局（实测
+				// 04:53:49 "room start counting -> 2"），与接力赛规则不符。
+				// 队伍来源：sub 552 写入的 Seat.Team（1..6 = A..F，3 个棒次/队）。
+				if (session.RoomId > 0)
+				{
+					bool isRelay = false;
+					int[] teamCount = new int[7]; // 索引 1..6
+					lock (RoomsLock)
+					{
+						GameRoom room;
+						if (Rooms.TryGetValue(session.RoomId, out room))
+						{
+							isRelay = room.Tread;
+							foreach (Seat seat in room.Seats)
+							{
+								if (seat.Team >= 1 && seat.Team <= 6)
+								{
+									teamCount[seat.Team]++;
+								}
+							}
+						}
+					}
+					if (isRelay)
+					{
+						int fullTeams = 0;
+						string breakdown = "";
+						for (int t = 1; t <= 6; t++)
+						{
+							if (teamCount[t] >= 3)
+							{
+								fullTeams++;
+							}
+							breakdown += t + ":" + teamCount[t] + " ";
+						}
+						TlLog.Info("room relay start check teams[" + breakdown.Trim()
+							+ "] full=" + fullTeams);
+						if (fullTeams < 2)
+						{
+							Send(stream, link, new TlWriter((int)TlAgentPacket.REUQEST_CANT_START_COUNTING_ACK).Payload());
+							TlLog.Info("room start denied relay need 2 full teams of 3, got " + fullTeams);
+							return;
+						}
+					}
+				}
 				byte[] ack = new TlWriter((int)TlAgentPacket.REQUEST_START_COUNTING_ACK).Payload();
 				List<int> users = RoomUsers(session.RoomId);
 				if (users.Count == 0)
@@ -5024,6 +5096,112 @@ namespace TalesLand
 					SendRoomNotes(NotesFor(teamUsers, teamNote));
 				}
 				TlLog.Info("room select team index " + index + " team " + team + " -> " + (teamUsers.Count == 0 ? 1 : teamUsers.Count));
+				return;
+			}
+			// --------------------------------------------------------------
+			// 接力赛（ relay / リレー ）房间队伍与棒次。
+			//
+			// 客户端在リレー房间里点 TeamA..F / 棒次 / 左右 Wait 时发 sub 552，
+			// body = 1 字节的选择码（3..20，见下）；点「Team 自動選択」发 sub 555
+			// （无 body）。这两个 opcode 以前完全没处理，客户端发出后收不到任何
+			// 回应，于是按钮全部点了没反应 —— 这就是「A~F 选不了、Wait 按不了、
+			// 棒次选不了、自動選択 没反应」的根因。
+			//
+			// 从客户端 0x922410 的调用点逆出来的选码规律（每个队伍 3 个棒次）：
+			//   TeamA -> 3,4,5     TeamB -> 6,7,8     TeamC -> 9,10,11
+			//   TeamD -> 12,13,14  TeamE -> 15,16,17  TeamF -> 18,19,20
+			//   wait1_btn / wait2_btn 也走 552（参数编码在 0x73a2d6 / 0x73a311）。
+			//
+			// 回包 553 = ROOM_PLAYER_SELECT_RELAY_TEAM，格式与已工作的 550
+			// （U8 index + U8 value）同构，广播给全房，让每个客户端更新队伍栏。
+			// --------------------------------------------------------------
+			if (sub == 552)
+			{
+				if (reader.Remaining < 1)
+				{
+					TlLog.Info("room relay select truncated");
+					return;
+				}
+				int selection = reader.U8();
+				int index = session.GameIndex ?? 0;
+				int roomId = session.RoomId;
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (roomId > 0 && Rooms.TryGetValue(roomId, out room))
+					{
+						foreach (Seat seat in room.Seats)
+						{
+							if (seat.Index == index)
+							{
+								// 选码 3..20 = 队伍 A..F 的 3 个棒次 -> 队伍 1..6。
+								// 选码 1/2 = 左右 Wait，不是队伍选择，不能写进 Team
+								// （否则等下按队伍统计人数时会把 Wait 当成选了 A/B 队）。
+								if (selection >= 3 && selection <= 20)
+								{
+									seat.Team = ((selection - 3) / 3) + 1;
+								}
+								break;
+							}
+						}
+					}
+				}
+				byte[] note = new TlWriter((int)TlAgentPacket.ROOM_PLAYER_SELECT_RELAY_TEAM)
+					.U8(index).U8(selection).Payload();
+				List<int> users = RoomUsers(roomId);
+				if (users.Count == 0)
+				{
+					Send(stream, link, note);
+				}
+				else
+				{
+					SendRoomNotes(NotesFor(users, note));
+				}
+				TlLog.Info("room relay select index " + index + " sel " + selection
+					+ " -> " + (users.Count == 0 ? 1 : users.Count));
+				return;
+			}
+			if (sub == 555)
+			{
+				// 「Team 自動選択」：按座位顺序轮流分配 6 个队伍，逐条回 553。
+				int roomId = session.RoomId;
+				List<KeyValuePair<int, int>> picks = new List<KeyValuePair<int, int>>();
+				lock (RoomsLock)
+				{
+					GameRoom room;
+					if (roomId > 0 && Rooms.TryGetValue(roomId, out room))
+					{
+						for (int i = 0; i < room.Seats.Count; i++)
+						{
+							Seat seat = room.Seats[i];
+							int team = (i % 6) + 1;
+							seat.Team = team;
+							// 每队第 1 棒：选码 = (team-1)*3 + 3。
+							int selection = (team - 1) * 3 + 3;
+							picks.Add(new KeyValuePair<int, int>(seat.Index, selection));
+						}
+					}
+				}
+				List<byte[]> notes = new List<byte[]>();
+				foreach (KeyValuePair<int, int> pick in picks)
+				{
+					notes.Add(new TlWriter((int)TlAgentPacket.ROOM_PLAYER_SELECT_RELAY_TEAM)
+						.U8(pick.Key).U8(pick.Value).Payload());
+				}
+				List<int> users = RoomUsers(roomId);
+				foreach (byte[] note in notes)
+				{
+					if (users.Count == 0)
+					{
+						Send(stream, link, note);
+					}
+					else
+					{
+						SendRoomNotes(NotesFor(users, note));
+					}
+				}
+				TlLog.Info("room relay auto-team " + notes.Count + " seat(s) -> "
+					+ (users.Count == 0 ? 1 : users.Count));
 				return;
 			}
 			TlLog.Info("room sub " + sub + " bytes=" + reader.Remaining);
