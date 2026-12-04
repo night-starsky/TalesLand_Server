@@ -226,9 +226,53 @@ namespace TalesLand
 		//
 		// ★ 反过来：下面这些键**仍然在 friendopt.ini 里**，仍然是热切换，
 		//   不要误以为也固化了 ——
-		//   group / listrows / rowgroup / rowflag / farmticket / farmjoinpopup /
-		//   farmlist / farmplace / farmitems / charlist / sendlog / uinick /
-		//   farmcard / grouplist / gname1 / gname2 / farmbook / farmdiag
+		//   group / listrows / rowgroup / rowflag / farmjoinpopup /
+		//   farmlist / farmitems / charlist / sendlog / uinick /
+		//   farmcard / grouplist / gname1 / gname2 / farmdiag
+		//
+		// ------------------------------------------------------------------
+		// FROZEN v108 -- 农场五键彻底固化，FriendOpt 调用已【全部移除】
+		//               （2026-12-05 02:00 复原 00:04 状态）
+		//
+		// 编号说明：不叫 v102，是因为 v100~v107 已被好友列表那批实验占用
+		// （完整快照见 TalesLand/TlAgent.cs.v107_friend_work），避免混淆。
+		//
+		// 与 v45 的区别：v45 只是删了 ini 行、保留 FriendOpt 默认参数；
+		// v102 是连调用一起删掉，值变成代码里的 const / 字面量。
+		// 这样即使有人在 ini 里手写这些键，也【绝对不会】被读到。
+		//
+		//   farmperiod   = "0" + inject=true  ServerSettings()
+		//        CheckFarmPeirod 恒写 0。农场永久、不弹「农场制作成功」。
+		//        删掉的 1 / keep 两个值：1 会重新打开过期判定（三个比较点
+		//        0x805A0E / 0x85837E / 0x6E42B2 全部生效）；keep 依赖 DB 里
+		//        本来就不存在的那一行，等于没写。
+		//
+		//   farmroommax  = auto = FarmMaxOf(farm)   进房 HUD 打包处
+		//        删掉 +N / -N / 绝对值三条分支。客户端自己会做 +2 换算，
+		//        服务端再补一次会被钳到 20 以下。
+		//
+		//   farmtalktype = 1    FarmListRow() + FarmTalkingModeBody()
+		//        两处都恒 1。写 <1 会被客户端判成非法类型 ——
+		//        名字控件空白 + 人数显示 "[0/0]"。
+		//
+		//   farmmaptype  = 0    FarmListRow()
+		//        非 0 会去加载不存在的 farmMapImage_small%d.png。
+		//
+		//   farmlistmode = 回显 tab        FarmListMode()
+		//        整个函数简化成 return (tab<0||tab>3) ? 1 : tab;
+		//        mode 与 tab 不符时客户端一行都不画。
+		//
+		//   farmlistab   = A=count / B=0   FarmListHeader()
+		//        删掉整段 "a,b" 解析。A=总行数、B=页码，这就是正确值。
+		//
+		// 另：grouplist 的【默认值】按 FROZEN v101 从 "6" 改为 "both"
+		//     （键本身仍可热切换，见 sub10/sub13 handler 处的注释）。
+		//
+		// FROZEN v96 -- farmticket 键与 GET_MY_TICKET_INFO(270/271) handler 已彻底删除。
+		//   用户实测：客户端「我的票券」只读本地 GUI，根本不解析服务端 271 的票券数，
+		//   服务端回什么数字都无效。op270 现在落到 unhandled opcode 日志分支
+		//   （只记日志，不断线、不响应），对客户端零影响。
+		//   枚举 GET_MY_TICKET_INFO_REQ/ACK 保留（opcode 名称表 Name() 要用）。
 		// ==================================================================
 
 		private const int Seed = 0x5eed1234;
@@ -351,41 +395,11 @@ namespace TalesLand
 		private const int DefaultRaceMap = 1;
 		private const int GameKindFarm = 53;
 
-		// v32: the TalesBook / farm collection ("童話書") item list.
-		//
-		// The book itself is client-side data: tr1.pkg holds
-		//   gui\Total\UserBook.gui            + UserBook_FarmListDlg.gui
-		//   gui\Total\UserBook_CardBookDlg.gui + UserBook_CardDlg.gui
-		//   gui\Total\UserBook_BackGround.gui
-		// and tr4.pkg holds the 90 entry definitions
-		//   script\EssenNewFarmCollectionInfo.txt   (UTF-16 CSV)
-		//     //fdFarmItemDesc,fdCategory,fdCollectionPath,fdDesc,fdModelName
-		//     1900,1,"豆畑から収穫可能","...","Pl_field19"
-		// i.e. every asset is present, so "the book will not open" was never a
-		// missing-resource problem -- it was the server answering 423 with a
-		// bare U32(0), i.e. "you have collected 0 entries".
-		//
-		// Client handler for 424 is 0x955F94 (table base 0x963E38, index 424):
-		//   0x955F9D 0x920270  -> u32 count
-		//   0x955FBF cmp count, 0 / jbe 0x956030        ; 0 rows = empty book
-		//   loop:
-		//   0x955FD0 0x920270  -> u32 itemId
-		//   0x955FDE 0x919540  -> u8  flag  (0x919540 = cmp al,1 / sete)
-		//   0x955FF8 0x931530     builds {u32 itemId; u8 flag;}
-		//   0x956020 0x492250     push_back
-		//   0x956051 [vtbl+0x300] hands the finished list to the book dialog
-		// So the payload is: u32 count, then count * (u32 itemId, u8 flag).
-		private static readonly int[] FarmCollectionIds = new int[]
-		{
-			1900, 2142, 2172, 1901, 2143, 2173, 1902, 2144, 2174, 1903, 2145, 2175,
-			1904, 2146, 2176, 1905, 2147, 2177, 1906, 2148, 2178, 1907, 2149, 2179,
-			1908, 2150, 2180, 1909, 2151, 2181, 1910, 2152, 2182, 1911, 2153, 2183,
-			1912, 2154, 2184, 1913, 2155, 2185, 1914, 2156, 2186, 1915, 2157, 2187,
-			1916, 2158, 2188, 1917, 2159, 2189, 1918, 2160, 2190, 1919, 2161, 2191,
-			1920, 2162, 2192, 1921, 2163, 2193, 1922, 2164, 2194, 1923, 2165, 2195,
-			1924, 2166, 2196, 1925, 2167, 2197, 1926, 2168, 2198, 1927, 2169, 2199,
-			1928, 2170, 2200, 1929, 2171, 2201
-		};
+		// FROZEN v97 -- v32 的 TalesBook / 农场收藏图鉴(423->424)实验代码已全部删除。
+		//   童话书 BUG 在 v54 已用 BookUnlockFlag/BookQuestNum 固化；
+		//   「查看农场主是谁」走 farmcard(101/111)，与 423 收藏图鉴无关。
+		//   op423 现在落到 unhandled opcode 日志分支（只记日志，不断线、不响应）。
+		//   枚举 MY_FARM_COLLECTION_LIST_REQ/OK(423/424) 保留供 Name() 日志使用。
 		private const int MakeRoomFailAlready = 2;
 		private const int MakeRoomFailOther = 7;
 		private const int EnterRoomFailed = 63;
@@ -482,8 +496,6 @@ namespace TalesLand
 			(int)TlAgentPacket.CHAOS_CHANNEL_GET_ALL_USER_POINT_INFO_REQ, (int)TlAgentPacket.CHAOS_CHANNEL_GET_ALL_USER_POINT_INFO_OK,
 			(int)TlAgentPacket.GET_QUEST_STATE_EX_REQ, (int)TlAgentPacket.GET_QUEST_STATE_EX_OK,
 			(int)TlAgentPacket.CHALLENGE_SUBJECT_INFO_REQ, (int)TlAgentPacket.CHALLENGE_SUBJECT_INFO_ACK,
-			// MY_FARM_COLLECTION_LIST_REQ/OK used to live here (bare U32 0).
-			// v32 gives it a real handler -- see FarmCollectionBody.
 			(int)TlAgentPacket.UNK_427, (int)TlAgentPacket.UNK_428,
 			(int)TlAgentPacket.UNK_429, (int)TlAgentPacket.UNK_430,
 			(int)TlAgentPacket.EMBLEM_USER_INFO_REQ, (int)TlAgentPacket.EMBLEM_USER_INFO_RESULT_OK,
@@ -2140,15 +2152,6 @@ namespace TalesLand
 				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_OK).U32(0).Payload());
 				return;
 			}
-			if (op == (int)TlAgentPacket.MY_FARM_COLLECTION_LIST_REQ)
-			{
-				// v32: the TalesBook / farm collection. Was falling into
-				// EmptyU32Lists below, which answered "0 collected entries"
-				// and left the book blank.
-				Send(stream, link, new TlWriter((int)TlAgentPacket.MY_FARM_COLLECTION_LIST_OK)
-					.Bytes(FarmCollectionBody()).Payload());
-				return;
-			}
 			for (int i = 0; i < EmptyU32Lists.Length; i += 2)
 			{
 				if (op == EmptyU32Lists[i])
@@ -2198,24 +2201,6 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.QUIZ_MODE_GET_CATEGORY_REQ)
 			{
 				Send(stream, link, new TlWriter((int)TlAgentPacket.QUIZ_MODE_GET_CATEGORY).U8(1).Payload());
-				return;
-			}
-			if (op == (int)TlAgentPacket.GET_MY_TICKET_INFO_REQ)
-			{
-				// "Give every player a farm ticket, and make it never expire."
-				// This used to answer 0 / 0, which is "no ticket", so any UI that
-				// gates on it fell through to the buy-ticket branch and loaded
-				// gui\farm\FarmTicketBuy.gui - a file this build does not ship.
-				// Answering a large count plus a far deadline keeps the ticket
-				// permanent without touching the item table.
-				// friendopt.ini:  farmticket=<count>  (default 999, 0 = old behaviour)
-				int tickets;
-				if (!int.TryParse(FriendOpt("farmticket", "999"), out tickets))
-				{
-					tickets = 999;
-				}
-				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_MY_TICKET_INFO_ACK)
-					.U32(0).U32((uint)Math.Max(0, tickets)).Payload());
 				return;
 			}
 			if (op == (int)TlAgentPacket.IS_EXIST_CONFIRMATION_PASSWORD_REQ)
@@ -3312,19 +3297,16 @@ namespace TalesLand
 				//
 				// The 48-byte record is seeded the way the client's own default
 				// constructor (0x75F190) does it: five -1 words then zeros, with
-				// the item description in the first slot. friendopt.ini:
-				//   farmplace=1 (default) answer op 30
-				//   farmplace=0 stay silent (pre-v36 behaviour)
+				// the item description in the first slot.
+				// FROZEN v98 -- 原 farmplace 键已固化：本 handler 无条件执行
+				//   （写库 + 回 op30），friendopt.ini 不再读取。
+				//   ★ 不能删这段：SetFarmItemsOf 是全服唯一的农场物品写库点，
+				//     删掉后农场买的东西重登即丢（tbluserfarmitem 无写入）。
 				int placeCount = reader.Remaining >= 4 ? (int)reader.U32() : 0;
 				List<int> placeIds = new List<int>();
 				for (int i = 0; i < placeCount && reader.Remaining >= 4; i++)
 				{
 					placeIds.Add((int)reader.U32());
-				}
-				if (FriendOpt("farmplace", "1") == "0")
-				{
-					TlLog.Info("farm place " + placeIds.Count + " item(s) ignored (farmplace=0)");
-					return;
 				}
 				// v65 -- 追加，不是替换。
 				//
@@ -3994,11 +3976,21 @@ namespace TalesLand
 				// row per entry). So answer the group query with a sub 39 too.
 				//
 				// friendopt.ini:  grouplist=39|6|11|both
-				//   39   - sub 39 mode 0 list only (default)
+				//   39   - sub 39 mode 0 list only
 				//   6    - sub 6 roster rows only (previous behaviour)
-				//   11   - sub 11 rows only
+				//   11   - sub 11 rows only (语义错误，见上，别用)
 				//   both - sub 6 roster rows and then the sub 39 list
-				string how = FriendOpt("grouplist", "6");
+				//
+				// ★ FROZEN v101 -- 默认值从 "6" 改成 "both"（2026-12-05 02:00 复原）
+				//   「好友在缓存里但列表画不出来」的根因修复：
+				//   sub 6 只写 roster 缓存 edi+0xA330，
+				//   页签真正渲染读的是 edi+0xA35C 那个 vector，
+				//   唯一能填它的 opcode 是 sub 39。只发 sub 6 = 有数据但看不见。
+				//   两者都发：sub6 让客户端认识这个人，sub39 让他真正画出来。
+				//   注：v100 之前 both 有害，是因为当时 sub39 用 FriendGroup()=0
+				//   当 key，会把每个好友画成顶层「分组」；v101 改成
+				//   FriendRowGroup()=1 挂到 sub32 的 Friends 节点下之后，both 才是对的。
+				string how = FriendOpt("grouplist", "both");
 				if (how == "6" || how == "both" || how == "11")
 				{
 					foreach (string nick in inGroup)
@@ -6641,37 +6633,6 @@ namespace TalesLand
 		private static readonly System.Text.Encoding Big5 =
 			System.Text.Encoding.GetEncoding(950);
 
-		/// <summary>
-		/// MY_FARM_COLLECTION_LIST_OK (424) body: u32 count, then
-		/// count * (u32 itemId, u8 flag). See FarmCollectionIds for the
-		/// client-side proof of the layout.
-		///
-		/// friendopt.ini:
-		///   farmbook=all   (default) every entry flagged collected -> full book
-		///   farmbook=none  every entry flagged 0 (all "not yet collected")
-		///   farmbook=off   bare U32(0), the old (empty book) behaviour
-		/// </summary>
-		private static byte[] FarmCollectionBody()
-		{
-			string mode = FriendOpt("farmbook", "all").Trim().ToLowerInvariant();
-			if (mode == "off")
-			{
-				TlLog.Info("farm collection list -> off (bare U32 0, old behaviour)");
-				return TlWriter.Bare(8).U32(0).Payload();
-			}
-			bool have = mode != "none";
-			TlWriter w = TlWriter.Bare(16 + FarmCollectionIds.Length * 5);
-			w.U32((uint)FarmCollectionIds.Length);
-			for (int i = 0; i < FarmCollectionIds.Length; i++)
-			{
-				w.U32((uint)FarmCollectionIds[i]);
-				w.Bool(have);
-			}
-			TlLog.Info("farm collection list -> " + FarmCollectionIds.Length
-				+ " rows flag=" + (have ? 1 : 0) + " (farmbook=" + mode + ")");
-			return w.Payload();
-		}
-
 		private static void WriteFarm(TlWriter w, int unique, string name)
 		{
 			// Field order verified against the client's own deserializer at
@@ -6818,44 +6779,30 @@ namespace TalesLand
 		//                 2 / 3        (popular / weekly, untested)
 		// Read live, so it can be flipped without a restart.
 		// ------------------------------------------------------------------
-		// v39: the mode is the tab the CLIENT asked for. farmlistmode is now
-		// only an override for experiments (-1 = echo the request word).
+		// v39: the mode is the tab the CLIENT asked for.
+		//
+		// ★ FROZEN -- farmlistmode 键已固化（2026-12-05 02:00）
+		//   原来这里读 FriendOpt("farmlistmode","-1"): -1 = 回显 tab，0..3 = 强制。
+		//   实测只有「回显 tab」是对的，其余三个值是实验残留，误配一次
+		//   整个农场列表就空掉（mode 与 tab 不符时客户端不画任何行）。
+		//   现在无条件回显 tab，friendopt.ini 里写 farmlistmode 已无效。
 		private static int FarmListMode(int tab)
 		{
-			int v;
-			if (!int.TryParse(FriendOpt("farmlistmode", "-1").Trim(), out v) || v < -1 || v > 3)
-			{
-				v = -1;
-			}
-			if (v >= 0)
-			{
-				return v;
-			}
 			return (tab < 0 || tab > 3) ? 1 : tab;
 		}
 
 		// A / B are the two words mode 1 hands to the window at vtable+0x3B0
-		// (mode 0 handed them at +0x34/+0x40 instead). Defaults are total=1,
-		// page=0; friendopt.ini farmlistab=<a>,<b> overrides them for testing.
+		// (mode 0 handed them at +0x34/+0x40 instead). A = total rows, B = page.
+		//
+		// ★ FROZEN -- farmlistab 键已固化（2026-12-05 02:00）
+		//   原来这里解析 "a,b" 两段覆盖 A/B，纯属探测「客户端到底读哪一格」的
+		//   临时手段。现已确认 A=count / B=0 即正确，解析块整段删除。
+		//   friendopt.ini 里写 farmlistab 已无效。
 		private static void FarmListHeader(TlWriter w, int mode, int count)
 		{
 			w.U32((uint)mode);
-			string ab = FriendOpt("farmlistab", "").Trim();
 			int a = count;
 			int b = 0;
-			if (ab.Length > 0)
-			{
-				string[] parts = ab.Split(',');
-				int parsed;
-				if (parts.Length >= 1 && int.TryParse(parts[0].Trim(), out parsed))
-				{
-					a = parsed;
-				}
-				if (parts.Length >= 2 && int.TryParse(parts[1].Trim(), out parsed))
-				{
-					b = parsed;
-				}
-			}
 			w.U32((uint)Math.Max(0, a));
 			w.U32((uint)Math.Max(0, b));
 			w.U32((uint)count);
@@ -6898,14 +6845,14 @@ namespace TalesLand
 			string owner = NicknameOf(db, session.AccountId ?? 0);
 			int max = FarmMaxOf(farmUnique);
 			int occupants = RoomUsers(900000 + GameKindFarm + farmUnique).Count;
-			int talkType = 1;
-			int.TryParse(FriendOpt("farmtalktype", "1").Trim(), out talkType);
-			if (talkType < 1)
-			{
-				talkType = 1;
-			}
-			int mapType = 0;
-			int.TryParse(FriendOpt("farmmaptype", "0").Trim(), out mapType);
+			// ★ FROZEN -- farmtalktype / farmmaptype 两键已固化（2026-12-05 02:00）
+			//   talkType 恒 1（聊天农场类型），mapType 恒 0（farmMapImage_small%d）。
+			//   原来这两个值读 friendopt.ini，但客户端渲染只认这一组常量：
+			//   talkType<1 会被判成非法类型 -> 名字控件空白 + "[0/0]"，
+			//   mapType 非 0 会去加载不存在的 farmMapImage_small%d.png。
+			//   friendopt.ini 里写 farmtalktype / farmmaptype 已无效。
+			const int talkType = 1;
+			const int mapType = 0;
 			int mode = FarmListMode(tab);
 			TlWriter w = TlWriter.Bare(256);
 			FarmListHeader(w, mode, 1);                 // mode + A + B + count (+C for mode 0)
@@ -7006,12 +6953,11 @@ namespace TalesLand
 		// 当成 type 字节吃掉，HUD 农场名立刻被净空（v38 的现象）。
 		private static byte[] FarmTalkingModeBody(int farmUnique, int maxUsers, bool talking, string title)
 		{
-			int talkType = 1;
-			int.TryParse(FriendOpt("farmtalktype", "1").Trim(), out talkType);
-			if (talkType < 1)
-			{
-				talkType = 1;
-			}
+			// ★ FROZEN -- farmtalktype 已固化（2026-12-05 02:00）
+			//   这份 body 是 {result, talking, talkType, maxUsers, talking, title}
+			//   六段，一段都不能少（见文件顶部 FROZEN v42 的守卫说明）。
+			//   talkType 恒 1；写 <1 会让客户端判成非法类型，整块聊天农场面板不画。
+			const int talkType = 1;
 			if (maxUsers < 2 || maxUsers > FarmMaxPlayers)
 			{
 				maxUsers = FarmMaxOf(farmUnique);
@@ -7121,32 +7067,16 @@ namespace TalesLand
 			//
 			// v41: the client does NOT print that byte verbatim. A farm whose stored
 			// limit is 20 renders "1/18", so it either reserves two slots (owner +
-			// helper) or clamps to its own constant. friendopt.ini now exposes the
-			// value so it can be pinned down without a rebuild:
-			//   farmroommax=auto   (default) send FarmMaxOf(farm)
-			//   farmroommax=+2     add 2 (tests the "reserved slots" theory: 20 -> 20)
-			//   farmroommax=22     send an absolute value
+			// helper) or clamps to its own constant.
+			//
+			// ★ FROZEN -- farmroommax 键已固化（2026-12-05 02:00）
+			//   原来这里有三条分支：auto（发 FarmMaxOf）/ +N / -N（相对增减）/ 绝对值。
+			//   那三条是为了验证「预留两个槽位」假说而临时加的，只需 auto 一条：
+			//   客户端自己会做 +2 的换算，服务端再补一次就成了 20+2=22 被钳到 20 以下。
+			//   现在恒发 FarmMaxOf(farmUnique)，friendopt.ini 里写 farmroommax 已无效。
 			int roomMax = FarmMaxOf(farmUnique);
-			string roomMaxOpt = FriendOpt("farmroommax", "auto").Trim().ToLowerInvariant();
-			if (roomMaxOpt.Length > 1 && (roomMaxOpt[0] == '+' || roomMaxOpt[0] == '-'))
-			{
-				int delta;
-				if (int.TryParse(roomMaxOpt, out delta))
-				{
-					roomMax = Math.Max(2, Math.Min(255, roomMax + delta));
-				}
-			}
-			else if (roomMaxOpt != "auto")
-			{
-				int fixedMax;
-				if (int.TryParse(roomMaxOpt, out fixedMax) && fixedMax >= 2 && fixedMax <= 255)
-				{
-					roomMax = fixedMax;
-				}
-			}
 			TlLog.Info("farm room enter farm=" + farmUnique + " room=" + roomId
-				+ " storedMax=" + FarmMaxOf(farmUnique) + " hudMax=" + roomMax
-				+ " (farmroommax=" + roomMaxOpt + ")");
+				+ " storedMax=" + FarmMaxOf(farmUnique) + " hudMax=" + roomMax);
 			w.U32(0).U8(53).U32(0).String(name).U8(roomMax).String("").U32(0).U32(roomId).U8(myIndex).U16(0).U32(0);
 			w.Bool(false).Bool(false).Bool(false).U32(0).U32(0);
 			WriteFarm(w, farmUnique, name);
@@ -7473,8 +7403,16 @@ namespace TalesLand
 			// which is what makes a farm permanent and removes the
 			// MSG_CREATE_FARM_OK popup (see 0x8053C6: `cmp eax,1 / jne` --
 			// the popup only fires when CheckFarmPeirod == 1).
-			string period = FriendOpt("farmperiod", "0").Trim().ToLowerInvariant();
-			bool inject = period == "0" || period == "1";
+			//
+			// ★ FROZEN -- farmperiod 键已固化（2026-12-05 02:00）
+			//   恒为 "0" 且 inject 恒 true：CheckFarmPeirod 一律写 0，
+			//   农场永久、不弹「农场制作成功」。
+			//   原来还有 1 / keep 两个值，1 会重新打开过期判定（三个比较点
+			//   0x805A0E / 0x85837E / 0x6E42B2 全部生效），keep 则依赖 DB 里
+			//   本来就不存在的那一行 —— 两个都是纯粹的故障源，一并删除。
+			//   friendopt.ini 里写 farmperiod 已无效。
+			const string period = "0";
+			const bool inject = true;
 			List<KeyValuePair<string, string>> rows = new List<KeyValuePair<string, string>>();
 			bool hasPeriod = false;
 			foreach (KeyValuePair<string, string> row in db.ClientSettings)

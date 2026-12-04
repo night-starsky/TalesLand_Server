@@ -5,3 +5,17 @@ bin/
 obj/
 .vs/
 *.user
+
+# Local source snapshots (working copies kept on disk, not in the repo)
+*.bak_*
+*.bak-*
+*.orig
+AgentServer/TalesLand/TlAgent.cs.v*_friend_work
+
+# Screenshot / capture scratch
+_trcap/
+
+# Reverse-engineering notes: local working documents, never published
+好友功能_逆向笔记.md
+*逆向笔记*
+
