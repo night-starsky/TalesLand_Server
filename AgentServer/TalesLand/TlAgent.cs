@@ -2651,10 +2651,12 @@ namespace TalesLand
 					.Bytes(QuestStateBody(questRows, true)).Payload());
 				if (questOwner > 0 && session.QuestStateRestoredFor != questOwner)
 				{
-					Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_STATE_OK)
-						.Bytes(QuestStateBody(questRows, false)).Payload());
+					// 343 是客户端 quest manager 建好后的请求（进主公园），
+					// 在这里用真实链路包逐条恢复任务状态（见 PushQuestStates）。
+					int pushed = PushQuestStates(stream, link, questRows);
 					session.QuestStateRestoredFor = questOwner;
-					TlLog.Info("quest restore user=" + questOwner + " rows=" + questRows.Count + " via=343");
+					TlLog.Info("quest restore user=" + questOwner + " rows=" + questRows.Count
+						+ " pushed=" + pushed + " via=343");
 				}
 
 				// Preserve the separate V68 TalesBook unlock path. Ordinary task
@@ -5402,6 +5404,29 @@ namespace TalesLand
 					.U32(row.Completed ? 4 : 1).U32(0).U32(0);
 			}
 			return w.Payload();
+		}
+
+		// 逐条恢复任务状态。整表包 344/362 的 applier 依赖客户端本地任务定义表，
+		// 而私服客户端没有这张表，整表包无法生效；因此改用客户端真实链路的单任务包：
+		//   已完成 -> 374 CHANGE_NEW_QUEST_STATE_OK，wire 4（完了）
+		//   进行中 -> 371 START_NEW_QUEST_OK（接取成功包，进入「遂行中QUEST」）
+		// 361（登录早期）只回 362 维持查询响应、不推通知包；状态在 343（进主公园）
+		// 时恢复，通知弹窗也只在此时出现一次。
+		private static int PushQuestStates(NetworkStream stream, TlLink link, List<TlQuestState> rows)
+		{
+			int pushed = 0;
+			foreach (TlQuestState row in rows)
+			{
+				if (row.QuestNum <= 0 || row.QuestNum == BookQuestNum) continue;
+				if (row.Completed)
+					Send(stream, link, new TlWriter((int)TlAgentPacket.CHANGE_NEW_QUEST_STATE_OK)
+						.U32((uint)row.QuestNum).U32(4u).Payload());
+				else
+					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK)
+						.U32((uint)row.QuestNum).Payload());
+				pushed++;
+			}
+			return pushed;
 		}
 
 

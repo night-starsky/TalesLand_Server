@@ -322,6 +322,10 @@ namespace TalesLand
         START_NEW_QUEST_OK = 371,
         START_NEW_QUEST_FAILED = 372,
         UNK_373 = 373,
+        // 374 的真实语义是 CHANGE_NEW_QUEST_STATE_OK（0x5CEB90），
+        // 客户端用 find-or-INSERT 直接写任务状态。包体 u32 questNum + u32 wire：
+        // wire 4=完了 / 1=受注中 / 0=删行。与 GIVE_UP_NEW_QUEST_OK 同值。
+        CHANGE_NEW_QUEST_STATE_OK = 374,
         GIVE_UP_NEW_QUEST_OK = 374,
         GIVE_UP_NEW_QUEST_FAILED = 375,
         UNK_376 = 376,
