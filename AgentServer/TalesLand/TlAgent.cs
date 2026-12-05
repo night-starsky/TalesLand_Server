@@ -660,6 +660,8 @@ namespace TalesLand
 					int goneRoom = RoomOf(gone);
 					SendRoomNotes(TakeSeat(gone));
 					CloseChatFarmOnLeave(goneRoom, gone);
+					// v110 -- 断线即向所有加我为好友的人广播 status=0（灰）。
+					BroadcastPresence(gone, live.Name, false);
 				}
 			}
 		}
@@ -792,6 +794,8 @@ namespace TalesLand
 					}
 				}
 			}
+			// v110 -- 登录即向所有加我为好友的人广播 status=1（绿）。
+			BroadcastPresence(userNum, shown, true);
 		}
 
 		private static void SendRoomNotes(List<RoomNote> notes)
@@ -3959,7 +3963,8 @@ namespace TalesLand
 				Send(stream, link, Community(3, addAck.Payload(), wide));
 				// The target still needs a settled roster row, otherwise the
 				// new friend only shows up after their next login.
-				PushToUser(other.AccountId, Community(6, FriendEntry(myNick, 0, FriendGroup()), false));
+				// v110 -- 请求者本人此刻必然在线，status=1 让这一行直接是绿的。
+				PushToUser(other.AccountId, Community(6, FriendEntry(myNick, 1, FriendRowGroup()), false));
 				TlLog.Info("community add friend '" + target + "' mutual with usernum "
 					+ other.AccountId + " msg='" + message + "'");
 				return;
@@ -3992,8 +3997,6 @@ namespace TalesLand
 				// why the group node stayed empty even though the roster cache
 				// held the friend.
 				string group = reader.Remaining >= 4 ? reader.Ansi() : "";
-				int me = session.AccountId ?? 0;
-				List<string> inGroup = FriendsOf(me);
 				// sub 6 alone did not put anything under the group node (log:
 				// sub=10 rem=12 hex=07 "Friends" 00 -> "1 sub6 rows" and the
 				// 友達 tab still drew nothing). sub 6 only fills the roster
@@ -4002,53 +4005,21 @@ namespace TalesLand
 				// sub 39 (0x94AB17, mode 0 = clear then push_back one 0x24 byte
 				// row per entry). So answer the group query with a sub 39 too.
 				//
-				// friendopt.ini:  grouplist=39|6|11|both
-				//   39   - sub 39 mode 0 list only
-				//   6    - sub 6 roster rows only (previous behaviour)
-				//   11   - sub 11 rows only (语义错误，见上，别用)
-				//   both - sub 6 roster rows and then the sub 39 list
-				//
-				// ★ FROZEN v101 -- 默认值从 "6" 改成 "both"（2026-12-05 02:00 复原）
-				//   「好友在缓存里但列表画不出来」的根因修复：
-				//   sub 6 只写 roster 缓存 edi+0xA330，
-				//   页签真正渲染读的是 edi+0xA35C 那个 vector，
-				//   唯一能填它的 opcode 是 sub 39。只发 sub 6 = 有数据但看不见。
-				//   两者都发：sub6 让客户端认识这个人，sub39 让他真正画出来。
-				//   注：v100 之前 both 有害，是因为当时 sub39 用 FriendGroup()=0
-				//   当 key，会把每个好友画成顶层「分组」；v101 改成
-				//   FriendRowGroup()=1 挂到 sub32 的 Friends 节点下之后，both 才是对的。
-				string how = FriendOpt("grouplist", "both");
-				if (how == "6" || how == "both" || how == "11")
-				{
-					foreach (string nick in inGroup)
-					{
-						if (how == "11")
-						{
-							TlWriter row = TlWriter.Bare(48);
-							row.Ansi(nick).U32(0).U8(FriendGroup() & 0xFF);
-							Send(stream, link, Community(11, row.Payload(), wide));
-						}
-						else
-						{
-							Send(stream, link, Community(6, FriendEntry(nick, 0, FriendGroup()), wide));
-						}
-					}
-				}
-				if (how == "39" || how == "both")
-				{
-					TlWriter l = TlWriter.Bare(256);
-					l.U8(0);                            // mode 0 = whole list
-					l.U32(inGroup.Count);
-					foreach (string nick in inGroup)
-					{
-						l.U16((ushort)(FriendGroup() & 0xFFFF));
-						l.U8(0);                        // 0 = normal row
-						l.Ansi(nick);
-					}
-					Send(stream, link, Community(39, l.Payload(), wide));
-				}
-				TlLog.Info("community group '" + group + "' -> " + inGroup.Count
-					+ " rows via " + how);
+				// FROZEN v112 -- sub 10（客户端展开组节点）不再重播 sub 6 行：
+				//   sub 6 在客户端缓存是无条件 push_back（0x949EB9），每次展开
+				//   都发就会叠加同名行。好友缓存由 sub 5 的幂等重播负责（先
+				//   sub12 清再 sub6 建），这里只发 sub 39 分组节点行。
+				// FROZEN v115 -- grouplist 开关已固化删除（原 friendopt.ini
+				//   grouplist=39|6|11|both）：v112 起四个取值走同一分支，
+				//   开关已无行为差异，恒发 sub 39 分组节点行。
+				TlWriter l = TlWriter.Bare(128);
+				l.U8(0);                            // mode 0 = whole list
+				l.U32(1);
+				l.U16((ushort)(FriendRowGroupValue & 0xFFFF));
+				l.U8(1);                            // flag=1 -> 允许挂叶子
+				l.Ansi(FriendGroupName);
+				Send(stream, link, Community(39, l.Payload(), wide));
+				TlLog.Info("community group '" + group + "' -> node row");
 				return;
 			}
 
@@ -4078,6 +4049,18 @@ namespace TalesLand
 					{
 						RemovePendingOf(me, target);
 					}
+					else if (sub == 14)
+					{
+						// v110 -- BLOCK：从好友名单移入遮断名单。遮断页签因此
+						// 不会出现重复行（好友页与遮断页各一份），遮断行在
+						// SendFriendLists 重播时以 blocked=true + status=0 下发。
+						RemoveFriendOf(me, target);
+						AddBlockOf(me, target);
+					}
+					else if (sub == 19)
+					{
+						RemoveBlockOf(me, target);
+					}
 					else if (sub == 26 && otherNum > 0 && myNick.Length > 0)
 					{
 						RemovePendingOf(otherNum, myNick);
@@ -4091,7 +4074,8 @@ namespace TalesLand
 					ackSub = 9;
 					if (otherNum > 0 && myNick.Length > 0)
 					{
-						PushToUser(otherNum, Community(6, FriendEntry(myNick, 0, FriendGroup()), false));
+						// v110 -- 接受者本人此刻必然在线，status=1（绿）。
+						PushToUser(otherNum, Community(6, FriendEntry(myNick, 1, FriendRowGroup()), false));
 					}
 				}
 				else
@@ -4200,31 +4184,24 @@ namespace TalesLand
 				// rows unread, and the row key 0 put the friend at the TOP of
 				// the tree, which is why it rendered as if it were a group.
 				//
-				// friendopt.ini:
-				//   listrows = empty (default) | friend | all
-				//     empty  - nothing anywhere (遮断 looks clean)
-				//     friend - roster into modes 1..3, 遮断 stays empty
-				//     all    - roster into every mode, 遮断 included (experiment)
-				//   rowgroup = the u16 key written into each row (tree parent /
-				//              depth). 0 renders at the top level; 1 nests under
-				//              the node sub 32 created.
-				//   rowflag  = the bool written into each row.
-				string opt = FriendOpt("listrows", "empty");
-				bool wantRows = opt == "all" || (opt == "friend" && mode != 0);
-				// When the player expands a node the client echoes the node back:
-				//   u8 mode | u16 key | u8 flag | STR name
+				// FROZEN v115 -- listrows 开关已固化删除（原 friendopt.ini
+				//   listrows=empty|friend|all）：
+				//   - v110 修复后 mode 0 是「给我整张好友表」的请求，恒发
+				//     分组节点行，「empty」分支（回空表 → 好友清单空）已删；
+				//   - 「all」（遮断页也塞好友行）是实验分支，已删；
+				//   - 展开/折叠 echo（mode 1..3 原样回显节点行）是正式行为，保留。
+				// When the player expands/collapses a node the client echoes the
+				// node back: u8 mode | u16 key | u8 flag | STR name
 				// live log: sub=38 rem=13 hex=02-00-00-01-05-00-00-00 "test2"
-				// i.e. mode=2, key=0, flag=1, name="test2". That key is the id the
-				// client itself assigned to the node, so answering with it is far
-				// better than guessing a constant in friendopt.ini.
 				int echoKey = -1;
+				int echoFlag = 0;
 				string echoName = "";
 				if (reader.Remaining >= 3)
 				{
 					echoKey = reader.U16();
 					if (reader.Remaining >= 1)
 					{
-						reader.U8();                      // flag
+						echoFlag = reader.U8() & 0xFF;   // new expanded state
 					}
 					if (reader.Remaining >= 4)
 					{
@@ -4238,60 +4215,62 @@ namespace TalesLand
 						}
 					}
 				}
-				int rowGroup = echoKey >= 0 ? echoKey : FriendRowGroup();
-				int rowFlag = FriendRowFlag();
+				int rowGroup = FriendRowGroupValue;
 				List<string> rows = FriendsOf(session.AccountId ?? 0);
 				if (echoKey >= 0)
 				{
 					TlLog.Info("community list mode " + mode + " echo key=" + echoKey
-						+ " flag=" + rowFlag + " name='" + echoName + "'");
+						+ " flag=" + echoFlag + " name='" + echoName + "'");
 				}
-				if (wantRows && mode == 0)
+				//
+				// FROZEN v111 -- 0x719560 CTRMessengerMainUI::processUserInfo,
+				// 彻底反汇编后的最终结论（2026-12-05 12:20）：
+				//
+				//   友達 tab（[ebx+0x470]==0）的树节点 = 0xA35C 显示列表的每一行
+				//   { u16 key; string name; bool flag }（0x719711 起逐行拷贝成节点）。
+				//   好友叶子（0x719A50 循环）挂载条件，三个都必须成立：
+				//     1. rec+0xA8（sub6 的 group 字段）== 当前节点的 key（0x719A89）
+				//     2. rec+0xCC == 0（非遮断，0x719A92）
+				//     3. rec+0xCD == 0（0x719A9C）
+				//   且节点行 flag==0 时直接跳过叶子挂载（0x719A2A）→ flag 必须为 1。
+				//   遮断 tab（tab==3，0x719CB5 起）平铺所有 rec+0xCC!=0 的名册行，
+				//   不看节点结构 → 「遮断全灰无分组」自动成立。
+				//
+				//   所以 sub 39 mode 0 的正确内容是【分组节点行】，绝不能放好友名
+				//   （好友名进了节点列表就是「好友变成分组」的根因）：
+				//     一行 { key=FriendRowGroup(), flag=1, name=gname1 }
+				//   sub 6 的 group 字段必须等于同一个 key，好友才能挂上去。
+				if (mode == 0)
 				{
-					// mode 0 is the only branch that consumes `count` rows.
-					TlWriter bulk = TlWriter.Bare(256);
-					bulk.U8(0).U32(rows.Count);
-					foreach (string nick in rows)
-					{
-						bulk.U16((ushort)(rowGroup & 0xFFFF));
-						bulk.U8(rowFlag & 0xFF);
-						bulk.Ansi(nick);
-					}
-					Send(stream, link, Community(39, bulk.Payload(), wide));
-					TlLog.Info("community list mode 0 -> " + rows.Count
-						+ " rows key=" + rowGroup + " flag=" + rowFlag);
+					// mode 0 is the only branch that consumes `count` rows, and it
+					// clears the vector first (0x70E030) - whatever we send here
+					// IS the whole node list.
+					TlWriter node = TlWriter.Bare(128);
+					node.U8(0).U32(1);
+					node.U16((ushort)(rowGroup & 0xFFFF));
+					node.U8(1);                        // flag=1 -> 叶子才会挂载
+					node.Ansi(FriendGroupName);
+					Send(stream, link, Community(39, node.Payload(), wide));
+					TlLog.Info("community list mode 0 -> 1 group node key=" + rowGroup
+						+ " name='" + FriendGroupName + "' (friends=" + rows.Count + ")");
 					return;
 				}
-				if (wantRows && rows.Count > 0)
+				if (echoKey >= 0)
 				{
-					// modes 1..3 read exactly one row per packet, so replay one
-					// packet per friend; the client dedupes with 0x931A10.
-					//
-					// rowgroup=auto replays the same friend once per candidate
-					// key (0..3) so a single click tells us which key nests the
-					// row under the sub 32 node and which one leaves it at the
-					// top level.
-					string keySpec = FriendOpt("rowgroup", "");
-					int[] keys = keySpec == "auto"
-						? new int[] { 0, 1, 2, 3 }
-						: new int[] { FriendRowGroup() };
-					foreach (int key in keys)
-					{
-						foreach (string nick in rows)
-						{
-							TlWriter one = TlWriter.Bare(128);
-							one.U8(mode).U32(1)
-							   .U16((ushort)(key & 0xFFFF))
-							   .U8(rowFlag & 0xFF)
-							   .Ansi(nick);
-							Send(stream, link, Community(39, one.Payload(), wide));
-						}
-					}
-					TlLog.Info("community list mode " + mode + " -> " + rows.Count
-						+ " rows keys=" + string.Join(",", keys) + " flag=" + rowFlag);
+					// modes 1..3 read exactly ONE node row: expand/collapse echo.
+					// Echo it back verbatim so the client's own node survives the
+					// dedupe push (0x931A10) with its new flag.
+					TlWriter one = TlWriter.Bare(128);
+					one.U8(mode).U32(1);
+					one.U16((ushort)(echoKey & 0xFFFF));
+					one.U8(echoFlag & 0xFF);
+					one.Ansi(echoName.Length > 0 ? echoName : FriendGroupName);
+					Send(stream, link, Community(39, one.Payload(), wide));
+					TlLog.Info("community list mode " + mode + " -> echo node key="
+						+ echoKey + " flag=" + echoFlag + " name='" + echoName + "'");
 					return;
 				}
-				// listrows=empty -> a clean, empty list for every mode.
+				// no echo payload -> a clean, empty list for this mode.
 				TlWriter blank = TlWriter.Bare(16);
 				blank.U8(mode).U32(0);
 				Send(stream, link, Community(39, blank.Payload(), wide));
@@ -4338,15 +4317,23 @@ namespace TalesLand
 		}
 
 		/// <summary>
-		/// Runtime-tunable friend-window knobs, read straight out of
-		/// friendopt.ini on every use so a value can be changed and the window
-		/// reopened without restarting the server.
+		/// FROZEN v115 -- 好友窗口（友達页签）参数固化（2026-12-05 用户实测通过）。
 		///
-		///   group=0        group index stamped on every roster row
-		///   gname1=        first string of the sub 32 group row (arg2)
-		///   gname2=Friends second string of the sub 32 group row (arg1)
-		///
-		/// Missing file or unreadable line falls back to the defaults.
+		/// 原 friendopt.ini「一、好友窗口 / 社区」一节的 7 个实验键
+		/// （group / listrows / rowgroup / rowflag / grouplist / gname1 / gname2）
+		/// 已从 ini 删除，实测值写死如下；往 ini 里再写这些键 100% 无效。
+		/// </summary>
+		private const int FriendRowGroupValue = 1;        // sub 39 行 key = sub 6 rec+0xA8：
+		                                                  // 0 会把好友画成顶层「分组」（v110 根因），
+		                                                  // 1 挂在 sub 32 建的 Friends 节点下（0x719A89）
+		private const string FriendGroupName = "Friends"; // sub 32 组名（0x94A017 读第一串）
+		private const string FriendGroupParent = "";      // sub 32 父组名（空 = 根节点，0x94A026）
+
+		/// <summary>
+		/// Runtime-tunable knobs, read straight out of friendopt.ini on every
+		/// use so a value can be changed and the window reopened without
+		/// restarting the server. Friend-window keys are FROZEN v115 (see the
+		/// constants above) and are no longer read from the ini.
 		/// </summary>
 		private static string FriendOpt(string key, string fallback)
 		{
@@ -4382,34 +4369,16 @@ namespace TalesLand
 			return fallback;
 		}
 
-		private static int FriendGroup()
-		{
-			int g;
-			return int.TryParse(FriendOpt("group", "0"), out g) ? g : 0;
-		}
-
-		// The u16 that goes into a sub 39 display row. It decides where the row
-		// lands in the tree: 0 puts it at the top level (which is why the friend
-		// looked like a group), 1 nests it under the node that sub 32 created.
-		// Kept separate from `group` because sub 6's rec+0xA8 and this row key
-		// may not want the same value.
+		// FROZEN v115 -- 原来这里级联读 friendopt.ini 的 rowgroup / group 两个
+		//   实验键。实测固化值 = 1（见上方 FriendRowGroupValue 注释）。
 		private static int FriendRowGroup()
 		{
-			int g;
-			string v = FriendOpt("rowgroup", "");
-			if (v.Length > 0 && int.TryParse(v, out g))
-			{
-				return g;
-			}
-			return FriendGroup();
+			return FriendRowGroupValue;
 		}
 
-		// The bool that goes into a sub 39 display row.
-		private static int FriendRowFlag()
-		{
-			int f;
-			return int.TryParse(FriendOpt("rowflag", "0"), out f) ? f : 0;
-		}
+		// FROZEN v115 -- FriendRowFlag() 已删除：v111 把 sub 39 行的 flag
+		//   写死为 1（节点 flag==0 时客户端直接跳过叶子挂载，0x719A2A），
+		//   该函数自 v111 起零调用点，属实验残留。
 
 		private static string NicknameOf(TlDb db, int userNum)
 		{
@@ -4457,11 +4426,22 @@ namespace TalesLand
 		/// </summary>
 		private static byte[] FriendEntry(string nick, int status, int group)
 		{
+			return FriendEntry(nick, status, group, false);
+		}
+
+		/// <summary>
+		/// FROZEN v110 — rec+0xCC 是遮断标记。客户端据此把人画进「遮断」页签，
+		/// 且只有 rec+0xCC==0 时才会去问对方在线状态。所以：
+		///   - 好友行 blocked=false，status 用真实在线状态（绿/灰分离）
+		///   - 遮断行 blocked=true + status=0（永远灰，符合参考图「遮断全灰」）
+		/// </summary>
+		private static byte[] FriendEntry(string nick, int status, int group, bool blocked)
+		{
 			TlWriter w = TlWriter.Bare(160);
 			w.Ansi(nick);                              // rec+0x00
-			w.U8(0);                                   // rec+0xCC blocked = false
+			w.U8(blocked ? 1 : 0);                     // rec+0xCC blocked
 			w.U8(0);                                   // rec+0xCD
-			w.U8(status & 0xFF);                       // rec+0xC8 status (0 = offline)
+			w.U8(blocked ? 0 : (status & 0xFF));       // rec+0xC8 status (0 = offline)
 			w.U16((ushort)(group & 0xFFFF));           // rec+0xA8 group
 			w.Ansi("");                                // rec+0x24 memo
 			w.U32(0);                                  // rec+0x40 userinfo.0
@@ -4501,12 +4481,38 @@ namespace TalesLand
 			// Previously the rows went out first and the only thing that ever
 			// created a node was the separate sub 31 request.
 			SendFriendGroup(stream, link, wide);
+			// v112 -- 幂等重播。sub 6 在客户端缓存（0xA32C vector）里是
+			//   无条件 push_back（0x949EB9），客户端自己零去重；重新登录
+			//   （进程不退）或反复开窗都会让同名 rec 叠加。sub 12 处理器
+			//   （0x94A292）= 按 nick 从缓存 erase（0x91DC90 删单条）+ 树
+			//   节点移除，无任何弹窗。所以每个名字先清后建：发多条 sub12
+			//   把历史叠加一并清掉，再发一条 sub6 重建。包体顺序按
+			//   0x94A292 的读取顺序：u8 在前，STR nick 在后。
 			List<string> friends = FriendsOf(me);
 			foreach (string nick in friends)
 			{
-				Send(stream, link, Community(6, FriendEntry(nick, 0, FriendGroup()), wide));
+				for (int i = 0; i < 10; i++)
+				{
+					Send(stream, link, Community(12,
+						TlWriter.Bare(48).U8(0).Ansi(nick).Payload(), wide));
+				}
+				// 好友行 blocked=false + 真实在线状态；rec+0xA8 必须等于
+				// 节点 key（0x719A89）。
+				Send(stream, link, Community(6,
+					FriendEntry(nick, StatusOfNick(nick), FriendRowGroup()), wide));
 			}
-			TlLog.Info("community friend roster replayed " + friends.Count + " rows");
+			List<string> blocked = BlockedOf(me);
+			foreach (string nick in blocked)
+			{
+				for (int i = 0; i < 10; i++)
+				{
+					Send(stream, link, Community(12,
+						TlWriter.Bare(48).U8(0).Ansi(nick).Payload(), wide));
+				}
+				Send(stream, link, Community(6, FriendEntry(nick, 0, FriendRowGroup(), true), wide));
+			}
+			TlLog.Info("community friend roster replayed " + friends.Count + " rows, "
+				+ blocked.Count + " blocked");
 			Send(stream, link, Community(7, null, wide));
 		}
 
@@ -4521,17 +4527,17 @@ namespace TalesLand
 		///
 		/// So the wire order is (name, parent). The client echoes str_a back as
 		/// the group name in its sub 10 member query, which confirms str_a is
-		/// the node key. Both strings stay configurable from friendopt.ini so
-		/// the pair can be swapped without a rebuild.
+		/// the node key.
+		/// FROZEN v115 -- 两个串已固化（FriendGroupName / FriendGroupParent）。
+		///   gname1 曾设为空字符串时客户端会建「无名节点」，页签什么都画
+		///   不出来 —— 组名必须是非空文字。
 		/// </summary>
 		private static void SendFriendGroup(NetworkStream stream, TlLink link, bool wide)
 		{
 			TlWriter g = TlWriter.Bare(64);
-			string a = FriendOpt("gname1", "Friends");
-			string b = FriendOpt("gname2", "");
-			g.Ansi(a).Ansi(b);
+			g.Ansi(FriendGroupName).Ansi(FriendGroupParent);
 			Send(stream, link, Community(32, g.Payload(), wide));
-			TlLog.Info("community friend group -> ('" + a + "', '" + b + "')");
+			TlLog.Info("community friend group -> ('" + FriendGroupName + "', '" + FriendGroupParent + "')");
 		}
 
 		/// <summary>
@@ -6534,6 +6540,7 @@ namespace TalesLand
 		private static readonly object FriendLock = new object();
 		private static Dictionary<int, List<string>> FriendList;
 		private static Dictionary<int, List<string>> PendingList;
+		private static Dictionary<int, List<string>> BlockedList;
 
 		private static void EnsureFriendState()
 		{
@@ -6549,6 +6556,7 @@ namespace TalesLand
 				}
 				Dictionary<int, List<string>> accepted = new Dictionary<int, List<string>>();
 				Dictionary<int, List<string>> pending = new Dictionary<int, List<string>>();
+				Dictionary<int, List<string>> blocked = new Dictionary<int, List<string>>();
 				try
 				{
 					if (File.Exists("friendstate.ini"))
@@ -6567,7 +6575,12 @@ namespace TalesLand
 							}
 							string keyText = line.Substring(0, eq).Trim();
 							bool isPending = keyText.StartsWith("P:", StringComparison.Ordinal);
+							bool isBlocked = keyText.StartsWith("B:", StringComparison.Ordinal);
 							if (isPending)
+							{
+								keyText = keyText.Substring(2);
+							}
+							else if (isBlocked)
 							{
 								keyText = keyText.Substring(2);
 							}
@@ -6589,7 +6602,9 @@ namespace TalesLand
 									names.Add(nick);
 								}
 							}
-							(isPending ? pending : accepted)[key] = names;
+							Dictionary<int, List<string>> target = isPending ? pending
+								: (isBlocked ? blocked : accepted);
+							target[key] = names;
 						}
 					}
 				}
@@ -6598,6 +6613,7 @@ namespace TalesLand
 				}
 				FriendList = accepted;
 				PendingList = pending;
+				BlockedList = blocked;
 			}
 		}
 
@@ -6606,7 +6622,7 @@ namespace TalesLand
 			try
 			{
 				List<string> lines = new List<string>();
-				lines.Add("# TalesLand friends. A:<usernum>=accepted  P:<usernum>=waiting");
+				lines.Add("# TalesLand friends. A:<usernum>=accepted  P:<usernum>=waiting  B:<usernum>=blocked");
 				lock (FriendLock)
 				{
 					foreach (KeyValuePair<int, List<string>> kv in FriendList)
@@ -6621,6 +6637,13 @@ namespace TalesLand
 						if (kv.Value.Count > 0)
 						{
 							lines.Add("P:" + kv.Key + "=" + string.Join(",", kv.Value.ToArray()));
+						}
+					}
+					foreach (KeyValuePair<int, List<string>> kv in BlockedList)
+					{
+						if (kv.Value.Count > 0)
+						{
+							lines.Add("B:" + kv.Key + "=" + string.Join(",", kv.Value.ToArray()));
 						}
 					}
 				}
@@ -6683,6 +6706,90 @@ namespace TalesLand
 		{
 			EnsureFriendState();
 			return ListOf(FriendList, userNum);
+		}
+
+		private static List<string> BlockedOf(int userNum)
+		{
+			EnsureFriendState();
+			return ListOf(BlockedList, userNum);
+		}
+
+		private static void AddBlockOf(int userNum, string nickname)
+		{
+			EnsureFriendState();
+			AddTo(BlockedList, userNum, nickname);
+		}
+
+		private static void RemoveBlockOf(int userNum, string nickname)
+		{
+			EnsureFriendState();
+			RemoveFrom(BlockedList, userNum, nickname);
+		}
+
+		/// <summary>
+		/// FROZEN v110 — 在线判断依据：Online 字典（userNum -> 昵称）。
+		/// 登录/进入世界时 MarkOnline 写入，socket 断开且无同账号连接时移除，
+		/// 所以这里的结果就是真实的绿/灰。status=1 给在线（绿），0 给离线（灰）。
+		/// </summary>
+		private static int StatusOfNick(string nick)
+		{
+			if (string.IsNullOrEmpty(nick))
+			{
+				return 0;
+			}
+			lock (SendLock)
+			{
+				foreach (string value in Online.Values)
+				{
+					if (value == nick)
+					{
+						return 1;
+					}
+				}
+			}
+			return 0;
+		}
+
+		/// <summary>
+		/// 反查「谁把我加为好友」并把我的最新状态推给他们。
+		///
+		/// FROZEN v112 -- 必须用 sub 4，不能用 sub 6！
+		///   sub 6 处理器（0x949D95）对缓存 vector 0xA32C 无条件 push_back
+		///   （0x949EA4-0x949EB9：查找循环比较结果被丢弃，esi==size 使 jb 永不
+		///   成立），收多少条就存多少条 —— 每次上下线推一条 sub6 就会在好友
+		///   列表叠出一行同名好友（12:40 截图的 8 个 00000 就是这么来的）。
+		///   sub 4 处理器（0x949B85）按 nick 查缓存，命中只更新 rec+0xC8 并
+		///   调树控件 vtbl+0x9E0(nick,status) 即时刷新节点，未命中才插入 ——
+		///   这才是原版的状态更新通道。
+		/// </summary>
+		private static void BroadcastPresence(int userNum, string nick, bool online)
+		{
+			if (userNum <= 0 || string.IsNullOrEmpty(nick))
+			{
+				return;
+			}
+			EnsureFriendState();
+			List<int> watchers = new List<int>();
+			lock (FriendLock)
+			{
+				foreach (KeyValuePair<int, List<string>> kv in FriendList)
+				{
+					if (kv.Key != userNum && kv.Value.Contains(nick))
+					{
+						watchers.Add(kv.Key);
+					}
+				}
+			}
+			foreach (int watcher in watchers)
+			{
+				PushToUser(watcher, Community(4,
+					TlWriter.Bare(48).Ansi(nick).U8(online ? 1 : 0).Payload(), false));
+			}
+			if (watchers.Count > 0)
+			{
+				TlLog.Info("presence " + nick + " " + (online ? "online" : "offline")
+					+ " -> " + watchers.Count + " friends (sub4)");
+			}
 		}
 
 		private static List<string> PendingOf(int userNum)

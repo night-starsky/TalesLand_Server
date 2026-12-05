@@ -198,6 +198,20 @@ namespace TalesLand
 				return;
 			}
 			byte[] inner = reader.Bytes(outer - 2);
+			// FROZEN v112 -- inner 是完整 community 帧，接收端按 0x9495E0 分发器
+			//   处理。sub 30（0x94A911 → 树 vtbl+0xA1C）是「好友申请通知」，
+			//   弹接受/拒绝框。客户端登录后会经 0x91A5C0 "send onlineme" 自动
+			//   向好友直发这种 9/10 字节帧（日志 bytes 9 = sub30 + Ansi("test")），
+			//   对方明明已经是好友却每次登录弹一次邀请 —— BUG「重复好友邀请」。
+			//   好友申请在这台服务器只走 9153 的 sub2（双向落库），客户端间的
+			//   sub30 一律丢弃。其余 sub 照旧转发并记录，便于后续排查。
+			int innerSub = inner.Length > 0 ? inner[0] : -1;
+			if (innerSub == 30)
+			{
+				TlLog.Info("community forward " + mine.Name + " -> " + target
+					+ " dropped fake invite (sub30, " + inner.Length + " bytes)");
+				return;
+			}
 			Client dest;
 			lock (Gate)
 			{
@@ -219,7 +233,8 @@ namespace TalesLand
 				byte[] frame = dest.Link.Wrap(w.Payload());
 				dest.Stream.Write(frame, 0, frame.Length);
 			}
-			TlLog.Info("community forward " + mine.Name + " -> " + target + " bytes " + inner.Length);
+			TlLog.Info("community forward " + mine.Name + " -> " + target + " bytes "
+				+ inner.Length + " sub=" + innerSub);
 		}
 	}
 }
