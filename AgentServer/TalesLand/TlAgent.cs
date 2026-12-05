@@ -26,11 +26,14 @@ namespace TalesLand
 		//
 		// 冻结的三条：
 		//   1) 「农场已经制作成功」弹窗每次进农场都弹
-		//      -> 根因：ServerSetting 包每条少了 U32 TYPE，客户端整包丢弃，
-		//         CheckFarmPeirod 永远吃 default "1"；而 0x8053C6 就是
-		//         `cmp eax,1 / jne` 控制 MSG_CREATE_FARM_OK 的唯一条件。
-		//      -> 守卫：ServerSettings() 里每条必须写 w.U32(1)；
-		//         farmperiod 必须下发 0。
+		//      -> 根因（v119 最终结论）：ServerSetting 包的 op23 handler
+		//         0x9541B2 格式 = U32 count + (STR key + STR value)×N，
+		//         每条【没有】TYPE 字段。v37 加了 U32 TYPE 导致整包错位，
+		//         CheckFarmPeirod 永远吃 default "1"；0x8053C6 的
+		//         `cmp eax,1 / jne` 因此控制 MSG_CREATE_FARM_OK 弹出。
+		//      -> 守卫：ServerSettings() 每条只能写 STR key + STR value，
+		//         farmperiod 恒发 "0"。绝不加 TYPE（v37）也绝不加 TYPE=3
+		//         （v118）—— 两次都被实测推翻，详见 FROZEN v119 注释。
 		//   2) 【我的农场】显示的不是农场生成日期
 		//      -> 根因：+0x48 被当成租期闸门填了未来值。
 		//      -> 守卫：CheckFarmPeirod=0 时 0x8059CE 直接跳过 0x8059E4 那段
@@ -50,6 +53,12 @@ namespace TalesLand
 		//        即服务端下发的 0 客户端没吃到。
 		//        -> 新守卫：WriteFarm 的两个 u64 都填期限（2099 unix ms），
 		//           见 WriteFarm 处注释。
+		//        ★ v116 推翻（2026-12-05 反汇编实证 + 用户双截图比对）：
+		//          「两个槽都填期限」让【我的农场】的生成日期槽显示 2099。
+		//          0x8059E4 的过期比较只读 +0x48（periodA），+0x50
+		//          （periodB）是 0x804302 打印的生成日期槽，无任何比较
+		//          引用。现在 periodA=2099 期限（闸门），periodB=
+		//          FarmCreatedOf()（生成日期）。见 WriteFarm 处注释。
 		//
 		//      ★ v60 补充（2026-11-28 00:4x）—— 和上面两条都无关的一处真缺陷：
 		//        tbluserfarm 里 userNum 1/2（v59 之前建的号）根本没有行，
@@ -66,11 +75,11 @@ namespace TalesLand
 		//      -> 守卫：StarterLeaseDays=36500、ItemDeadlineFromExpire 对
 		//         expire<=0 和已过期都给永久、cardtime 默认 safe。
 		//
-		// 回退开关（只改 friendopt.ini，不用重编）：
-		//   弹窗又出现   -> farmperiod=1
-		//   真要回收过期 -> itemlease=strict
-		// ★ 不要再给 ServerSettings 去掉那个 U32 TYPE，那会让整包设置失效，
-		//   连带把上面三条全部打回原形（v29「卡 LOADING」就是它引起的）。
+		// ★ FROZEN v120 -- 回退开关全部移除：
+		//   farmperiod 键（v99 删）/ itemlease 由 v45 缺省值固化；
+		//   不要再给 ServerSettings 加 U32 TYPE（v37/v118 两次实践证明
+		//   加了就整包错位、CheckFarmPeirod 吃默认 1）；也不要加别的
+		//   字段 —— op23 只认 U32 count + (STR key + STR value)×N。
 		// ==================================================================
 
 		// ==================================================================
@@ -241,11 +250,12 @@ namespace TalesLand
 		// v102 是连调用一起删掉，值变成代码里的 const / 字面量。
 		// 这样即使有人在 ini 里手写这些键，也【绝对不会】被读到。
 		//
-		//   farmperiod   = "0" + inject=true  ServerSettings()
-		//        CheckFarmPeirod 恒写 0。农场永久、不弹「农场制作成功」。
-		//        删掉的 1 / keep 两个值：1 会重新打开过期判定（三个比较点
-		//        0x805A0E / 0x85837E / 0x6E42B2 全部生效）；keep 依赖 DB 里
-		//        本来就不存在的那一行，等于没写。
+		//   farmperiod   = "0"  ServerSettings() 内 const CheckFarmPeriodValue
+		//        CheckFarmPeirod 恒写 0（无条件覆盖 + 缺失补行），农场合久、
+		//        不弹「农场制作成功」、不触发 FarmTicketBuy.gui 死路径。
+		//        删掉的 1 / keep 两个值：1 会重新打开过期判定；keep 依赖 DB 里
+		//        本来就不存在的那一行，等于没写。v120 又删掉 inject/hasPeriod
+		//        的死分支 —— 固化值不再有任何条件包裹。
 		//
 		//   farmroommax  = auto = FarmMaxOf(farm)   进房 HUD 打包处
 		//        删掉 +N / -N / 绝对值三条分支。客户端自己会做 +2 换算，
@@ -2008,6 +2018,11 @@ namespace TalesLand
 				string name = me != null && !string.IsNullOrEmpty(me.Nickname) ? me.Nickname : user;
 				MarkOnline(session, stream, (int)auth, name);
 				TlLog.Info("enter world user=" + name + " set=" + setNum);
+				// FROZEN v117 -- 进世界时对账农场行（建号路径之外的修复入口）：
+				//   清号后 userNum 复用、旧行残留的账号在这里被重绑
+				//   （name/created 对齐新账号），且必须在下面推送 myFarm
+				//   之前完成，客户端拿到的才是本账号的数据。
+				EnsureFarmRowFor((int)auth, name);
 				// Top up hold-item quests here, but do NOT push quest state.
 				//
 				// ENTER_WORLD fires before the client has built its quest manager.
@@ -6238,6 +6253,10 @@ namespace TalesLand
 				return;
 			}
 			EnsureFarmState();
+			// v117 -- 账号生成时间（userinfo.fdInsertTime）是农场行的权威锚点：
+			//   本服约定 farmUnique == fdUserNum、农场随角色生成，所以行上的
+			//   created 必须等于 fdInsertTime，不等 = 数据错位。
+			ulong accountCreated = AccountCreatedOf(userNum);
 			bool exists;
 			lock (FarmStateLock)
 			{
@@ -6245,10 +6264,48 @@ namespace TalesLand
 			}
 			if (exists)
 			{
+				// FROZEN v117 -- userNum 复用对账（用户发现"写A读B"）：
+				//   TRUNCATE userinfo 会把 auto_increment 归 1，新号复用旧
+				//   userNum，而 farmstate.ini / tbluserfarm 里还留着旧账号的
+				//   农场行（name/created 都是旧号的）。旧逻辑看到"行已存在"
+				//   就 early return，新号静默继承旧数据 —— 表现为【我的农场】
+				//   生成日期停在旧号的时间、农场名是旧号昵称。判定：行上
+				//   created != 账号 fdInsertTime -> 重绑 name/created 并落库。
+				//   （created 一致的行属于本账号，不动 —— 玩家可能已改名农场。）
+				ulong bound;
+				lock (FarmStateLock)
+				{
+					FarmCreated.TryGetValue(userNum, out bound);
+				}
+				if (accountCreated > 0 && bound != accountCreated)
+				{
+					lock (FarmStateLock)
+					{
+						FarmNames[userNum] = string.IsNullOrEmpty(nickname) ? ("Farm" + userNum) : nickname;
+						FarmCreated[userNum] = accountCreated;
+					}
+					SaveFarmState();
+					TlLog.Info("farm row rebound to account user=" + userNum
+						+ " name=" + nickname + " created=" + accountCreated
+						+ " (was " + bound + ", userNum reuse)");
+				}
 				return;
 			}
 			SetFarmNameOf(userNum, string.IsNullOrEmpty(nickname) ? ("Farm" + userNum) : nickname);
-			FarmCreatedOf(userNum);
+			// v117 -- 直接用 fdInsertTime 盖章，不走 FarmCreatedOf 的字典回退
+			//   （防止字典里残留旧账号的 stamp；fdInsertTime 缺失才退回 now）。
+			if (accountCreated > 0)
+			{
+				lock (FarmStateLock)
+				{
+					FarmCreated[userNum] = accountCreated;
+				}
+				SaveFarmState();
+			}
+			else
+			{
+				FarmCreatedOf(userNum);
+			}
 			TlLog.Info("farm row created at character creation user=" + userNum
 				+ " name=" + nickname + " (tbluserfarm)");
 		}
@@ -6941,19 +6998,33 @@ namespace TalesLand
 			// build. Always send a live period.
 			//
 			// ------------------------------------------------------------------
-			// 租期。两个 u64 填同一个活的时间戳：
+			// 租期。两个 u64 各司其职（FROZEN v116，2026-12-05 反汇编实证，
+			// 推翻 v55 的「两个槽一律填期限」）：
 			//
-			//   +0x48 -- MyFarmJoin(0x8059E4) 拿它减 now，差值必须非负，否则
-			//            跳到 0x805A02 去开 gui\farm\FarmTicketBuy.gui，而这个
-			//            gui 在本版本任何 pkg 里都不存在 ->「Cannot open file」。
-			//   +0x50 -- 农场窗口当成「农场日期」打印的那个槽。
+			//   +0x48（periodA）-- 全 exe 唯一消费者是 MyFarmJoin 的过期比较
+			//     0x8059E4：mov ecx,[esi+0xa920] / mov eax,[esi+0xa924]
+			//     （农场结构基址 = esi+0xA8D8，0x805A86 的 [esi+0xA8D8] =
+			//     farmUniqueNum 证实），64 位减 now，>0 正常 / <0 弹
+			//     FarmTicketBuy.gui。前置闸门 0x8059CA `test ebx,ebx / je`
+			//     （ebx=atoi(CheckFarmPeirod)，ServerSettings 修复后客户端
+			//     吃到 0 直接跳过整段比较）。此槽从不被显示。
+			//     -> 必须是未来值，保持 2099 期限。
 			//
-			// 实机上「第一个 2099 + 第二个生成日」仍然被判成过期，所以两个槽
-			// 一律填同一个期限。FarmDays()==0 时它是 2099-12-31 00:00 UTC 的
-			// unix 毫秒，无论客户端比哪个槽都远在未来。
+			//   +0x50（periodB）-- 农场窗口/资料卡把它当【生成日期】打印
+			//     （0x804302 格式化，单位 unix ms：现网 periodB=2099 unix ms
+			//     实测显示「2099年12月31日」）。用户双截图比对证实：
+			//     该槽正确值 = 角色生成时间（农场随角色生成）。
+			//     全 exe 扫描 +0x50 无任何过期比较引用 -> 填过去时间无风险。
+			//     -> 填 FarmCreatedOf(unique)（fdInsertTime 优先，永不回 0）。
+			//
+			//   v55 的「第一个 2099 + 第二个生成日仍被判过期」前提是当时
+			//   CheckFarmPeirod 没吃到 0（最终根因见 FROZEN v119：op23 包
+			//   从 v37 起被错加 U32 TYPE 导致整包错位），比较被强制执行；
+			//   v119 修好包格式后闸门生效，且 periodA 恒为未来值后
+			//   无论闸门状态如何比较都通过。
 			// ------------------------------------------------------------------
 			ulong periodA = FarmDeadlineUnixMs();
-			ulong periodB = periodA;
+			ulong periodB = FarmCreatedOf(unique);
 			string farmName = FarmNameOf(unique, name);
 			if (string.IsNullOrEmpty(farmName))
 			{
@@ -6968,7 +7039,7 @@ namespace TalesLand
 			}
 			bool isPublic = FarmPublicOf(unique);
 			TlLog.Info("farm period farm=" + unique
-				+ " a=" + periodA + " b=" + periodB
+				+ " a(deadline)=" + periodA + " b(created)=" + periodB
 				+ " days=" + FarmDays());
 			// Ansi (Big5) instead of String (Latin1): the farm name is the same
 			// kind of text as a nickname, and a CJK farm name used to arrive as
@@ -7652,52 +7723,29 @@ namespace TalesLand
 
 		private static byte[] ServerSettings(TlDb db)
 		{
-			// v29 -------------------------------------------------------
-			// The client asks for three farm switches through
-			// 0x93D7A0(ServerSetting::find(key, default)):
+			// ==================================================================
+			// FROZEN v120 -- 农场门禁（CheckFarmPeirod）修复固化（2026-12-05 实测通过）
 			//
-			//   EnableEnterFarm   default "true"
-			//   CheckFarmPeirod   default "1"    <- note the original typo
+			// 客户端 0x93D7A0 GetUserSystemInfo(key, default) 查设置表；缺
+			// CheckFarmPeirod 时回退默认 "1"（0xb05ca4）→ atoi=1 → 农场过期
+			// 检查开启 → 0x805A08 / 0x805B47 两处 0x804B10 打开
+			// gui\farm\FarmTicketBuy.gui —— 该 gui 在本版从未被引用（拿
+			// 2012/2013 版资源补进去显示韩文，证实是死路径）。
 			//
-			// 0x93D7A0 returns the CALLER'S DEFAULT when the key is absent
-			// (0x402C90 only writes "not found ServerSettingKey : %s(default:%s)"
-			// to the log; the string it returns is the default). So a missing
-			// CheckFarmPeirod does NOT disable the check -- it ENABLES it.
+			// 三个实测根因（v116..v119 逐字节反汇编，详见下方 v119 段）：
+			//   v116: periodB(+0x50) 是生成日期槽（0x804302 格式化），
+			//         periodA(+0x48) 是过期闸门（0x8059E4 唯一比较点）。
+			//   v117: userNum 复用时需对账农场行 name/created（已另处固化）。
+			//   v119: op23(SERVER_SETTING_INFO) 的 handler 是 0x9541B2，
+			//         包格式 = U32 count + (STR key + STR value)×N，
+			//         【没有 TYPE 字段】；v37 加 U32(1)、v118 改 U32(3)
+			//         都让整包错位，CheckFarmPeirod=0 从未生效。
 			//
-			// With the check on, three separate places compare a 64-bit value
-			// copied from myFarm+0x48 (the FIRST u64 of the op 18 farm struct)
-			// against "now" and pop MSG_FARM_EXPIRED_PERIOD when it is in the
-			// past:
-			//   0x805A0E  MyFarmJoin            (park clown -> my farm)
-			//   0x85837E  farm window
-			//   0x6E42B2  shared farm helper
-			//
-			// tblserversettinginfo has only 11 rows and none of them is
-			// CheckFarmPeirod, so the client falls back to "1" and runs the
-			// check. We can inject it explicitly, but v29 did that by default
-			// and the client hung at LOADING right after, so the default is
-			// now "keep" = send exactly what the DB holds (v28 behaviour).
-			//
-			// friendopt.ini:  farmperiod=0    -> force CheckFarmPeirod=0  (DEFAULT, v37)
-			//                 farmperiod=1    -> force CheckFarmPeirod=1
-			//                 farmperiod=keep -> send exactly what the DB holds
-			//
-			// v37: the default flipped from "keep" to "0" because the packet
-			// format bug above meant the value NEVER reached the client anyway.
-			// With the type word fixed, 0 now really does disable the check,
-			// which is what makes a farm permanent and removes the
-			// MSG_CREATE_FARM_OK popup (see 0x8053C6: `cmp eax,1 / jne` --
-			// the popup only fires when CheckFarmPeirod == 1).
-			//
-			// ★ FROZEN -- farmperiod 键已固化（2026-12-05 02:00）
-			//   恒为 "0" 且 inject 恒 true：CheckFarmPeirod 一律写 0，
-			//   农场永久、不弹「农场制作成功」。
-			//   原来还有 1 / keep 两个值，1 会重新打开过期判定（三个比较点
-			//   0x805A0E / 0x85837E / 0x6E42B2 全部生效），keep 则依赖 DB 里
-			//   本来就不存在的那一行 —— 两个都是纯粹的故障源，一并删除。
-			//   friendopt.ini 里写 farmperiod 已无效。
-			const string period = "0";
-			const bool inject = true;
+			// 固化：CheckFarmPeirod 恒写 "0"（关掉过期检查），表中的同名行
+			// 无条件覆盖、缺失则无条件补上；包体绝不带 TYPE 字段。
+			// friendopt.ini 的 farmperiod 键已于 v99 删除，写进去无效。
+			// ==================================================================
+			const string CheckFarmPeriodValue = "0";
 			List<KeyValuePair<string, string>> rows = new List<KeyValuePair<string, string>>();
 			bool hasPeriod = false;
 			foreach (KeyValuePair<string, string> row in db.ClientSettings)
@@ -7705,60 +7753,51 @@ namespace TalesLand
 				if (string.Equals(row.Key, "CheckFarmPeirod", StringComparison.OrdinalIgnoreCase))
 				{
 					hasPeriod = true;
-					rows.Add(inject
-						? new KeyValuePair<string, string>(row.Key, period)
-						: row);
+					rows.Add(new KeyValuePair<string, string>(row.Key, CheckFarmPeriodValue));
 				}
 				else
 				{
 					rows.Add(row);
 				}
 			}
-			if (inject && !hasPeriod)
+			if (!hasPeriod)
 			{
-				rows.Add(new KeyValuePair<string, string>("CheckFarmPeirod", period));
+				rows.Add(new KeyValuePair<string, string>("CheckFarmPeirod", CheckFarmPeriodValue));
 			}
 			// ------------------------------------------------------------------
-			// v37: EVERY ENTRY NEEDS A LEADING U32 TYPE WORD.
+			// FROZEN v119 -- 包里【绝对不能有 TYPE 字段】（2026-12-05 16:5x
+			// 逐字节实证，推翻 v37/v118）：
 			//
-			// Client parse site is the vtable method at 0x953500 (reached from
-			// the login packet dispatcher, not the farm table 0x952F40). Its
-			// loop is:
+			// 服务端发的是 SERVER_SETTING_INFO = op23。客户端跳转表
+			// 0x963E40 的 op23 表项 = 0x9541B2（不是 0x954379！那是 op24
+			// SERVER_SETTING_INFO_CHANGED 的 handler，之前一直看错函数）。
 			//
-			//   0x954379  read U32              -> count
-			//   0x9543C0  read U32              -> entry TYPE
-			//   0x9543D7  read STRING (0x919560)-> key
-			//   0x9543E5  read STRING (0x919560)-> value
-			//   0x9543F0  switch (type)
-			//             1 -> 0x4044F0 map[key] = value   (at +0x1EFB0)
-			//             2 -> 0x4044F0 map[key] = value
-			//             3 -> 0x40E9C0 find + 0x403C00 insert
-			//             other -> ignored
+			// op23 handler 0x9541B2 的包格式（完整反汇编）：
+			//   0x9541BD 读 U32 count
+			//   0x954200 循环：0x954209 call 0x919560 -> STR key (u32 长度前缀)
+			//                 0x954217 call 0x919560 -> STR value
+			//                 0x95428B call 0x403B20 -> 写入 [esi+0x1EFB0] map
+			//   循环体里【没有任何 TYPE/U32 字段】。
+			//   handler 收尾 0x954308 自己调 0x93D7A0(GetUserSystemInfo) 查询
+			//   刚写进去的表 -> 证实这张表就是查 CheckFarmPeirod 的那张。
+			//   （0x919560 读 u32 长度，TlWriter.String() 格式正确；老
+			//   ServerSettingHolder 的 u16 WriteBIG5Fixed_shortSize 是另一个
+			//   协议层，不适用这里。）
 			//
-			// We used to write count + (key,value) with NO type word, so the
-			// client read the key's own u32 length prefix as the type (a huge
-			// number, never 1/2/3 -> entry dropped) and then re-synchronised
-			// two bytes into the string. Every single setting was garbage, the
-			// "GetUserSystemInfo" lookup at 0x9542D9 always fell back to its
-			// default, and any key we tried to inject was silently discarded.
-			// That is the real reason v29's CheckFarmPeirod=0 "hung at
-			// LOADING": the injected row changed the byte count, so the
-			// desynchronised reader walked further into the packet.
-			//
-			// Type 1 is the plain string-map assignment and is what the retail
-			// AgentServer sent (WriteBIG5Fixed_shortSize pair preceded by the
-			// type word).
+			// v37 加的 U32 TYPE=1（v118 改成 3）被客户端当成第一个 key 的
+			// 长度前缀：整个包从第一字节起错位，所有设置（包括
+			// CheckFarmPeirod=0）全部解析成垃圾 -> GetUserSystemInfo 回退
+			// default "1" -> ebx=1 -> 过期检查开启 -> 0x805A08/0x805B47
+			// 两处 FarmTicketBuy.gui 死路径全开。
 			// ------------------------------------------------------------------
 			TlWriter w = new TlWriter((int)TlAgentPacket.SERVER_SETTING_INFO).U32(rows.Count);
 			foreach (KeyValuePair<string, string> row in rows)
 			{
-				// FROZEN v37 -- 这个 U32 是每条的 TYPE 字段，删了整包设置就废了。
-				// 客户端 0x9543C0 先读它再读 key/value，switch(type) 只认 1/2/3。
-				w.U32(1);
+				// FROZEN v119 -- 只发 STR key + STR value，绝无 TYPE。
 				w.String(row.Key).String(row.Value ?? "");
 			}
-			TlLog.Info("server settings " + rows.Count + " rows, farmperiod=" + period
-				+ " periodSent=" + (inject ? period : "db")
+			TlLog.Info("server settings " + rows.Count + " rows, CheckFarmPeirod="
+				+ CheckFarmPeriodValue
 				+ " keys=[" + string.Join(",", rows.ConvertAll(
 					delegate(KeyValuePair<string, string> kv) { return kv.Key + "=" + kv.Value; }).ToArray()) + "]");
 			return w.Payload();
