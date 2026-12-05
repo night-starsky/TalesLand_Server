@@ -8,6 +8,15 @@ using MySql.Data.MySqlClient;
 
 namespace TalesLand
 {
+	// =====================================================================
+	// V123-Remove-Invalid-Functions (2026-12-05)
+	//   v121: farm op100 只回 111（一次 UI handoff，修复"查看农场主"拉两次童话书），
+	//         删 farmcard 开关。
+	//   v122: farmjoinpopup / uinick 两实验键固化移除（进农场静默、昵称 both）。
+	//   v123: charlist 实验键删除（农场门禁 v119 修好后无意义，不固化）：
+	//         角色列表固定 BaseModelId + 201..205 角色物品，行为同原 all 值。
+	//   friendopt.ini 活跃键剩余：farmlist / farmitems / farmdiag / sendlog。
+	// =====================================================================
 	/// <summary>
 	/// TalesLand agent session. Speaks the opcode map in TlOpcodes.Generated.cs.
 	/// Layouts copied from the traced emulator handlers, not from the 2026 server.
@@ -235,9 +244,9 @@ namespace TalesLand
 		//
 		// ★ 反过来：下面这些键**仍然在 friendopt.ini 里**，仍然是热切换，
 		//   不要误以为也固化了 ——
-		//   group / listrows / rowgroup / rowflag / farmjoinpopup /
-		//   farmlist / farmitems / charlist / sendlog / uinick /
-		//   farmcard / grouplist / gname1 / gname2 / farmdiag
+		//   farmlist / farmitems / sendlog / farmdiag
+		//   （好友七键 v115、farmperiod v120、farmcard v121、
+		//     farmjoinpopup + uinick v122、charlist 实验键已删除，不在热切换列表）
 		//
 		// ------------------------------------------------------------------
 		// FROZEN v108 -- 农场五键彻底固化，FriendOpt 调用已【全部移除】
@@ -434,7 +443,8 @@ namespace TalesLand
 
 		// FROZEN v97 -- v32 的 TalesBook / 农场收藏图鉴(423->424)实验代码已全部删除。
 		//   童话书 BUG 在 v54 已用 BookUnlockFlag/BookQuestNum 固化；
-		//   「查看农场主是谁」走 farmcard(101/111)，与 423 收藏图鉴无关。
+		//   「查看农场主是谁」v121 起只回 111（一次 UI handoff，见 FROZEN v121）；
+		//   与 423 收藏图鉴无关（op423 客户端默认 stub，不期待回应）。
 		//   op423 现在落到 unhandled opcode 日志分支（只记日志，不断线、不响应）。
 		//   枚举 MY_FARM_COLLECTION_LIST_REQ/OK(423/424) 保留供 Name() 日志使用。
 		private const int MakeRoomFailAlready = 2;
@@ -3228,14 +3238,12 @@ namespace TalesLand
 				//
 				// The last argument is "silent": false fires the client's "my farm
 				// changed" notify (vtable +0x5F8), which the window renders as
-				// MSG_CREATE_FARM_OK - 「ファームを作成するのに成功しました。」.
-				// That is the popup that showed up on every single farm entry, so
-				// silent is the default now. The struct is still filled either
-				// way; only the notification is suppressed.
-				// friendopt.ini:  farmjoinpopup=0 (default, silent, no box)
-				//                 farmjoinpopup=1 (old behaviour, box every entry)
-				bool joinPopup = FriendOpt("farmjoinpopup", "0") == "1";
-				Send(stream, link, FarmInfo(wantFarm, farmTitle, !joinPopup));
+				// FROZEN v122 -- 原来这里读 friendopt.ini farmjoinpopup。
+				// 「ファームを作成するのに成功しました。」弹窗来自 FarmInfo 的
+				// 非 silent 通知（vtable+0x5F8 = myFarm 已变更），进农场就会触发，
+				// 并非真的创建了农场。两个值实测无差异，固化 silent=true：
+				// 进农场静默，不再弹那个误导性的「创建成功」框。
+				Send(stream, link, FarmInfo(wantFarm, farmTitle, true));
 				// Replay the stored farm objects. The client rebuilds its item
 				// list from op 30, so without this a purchase looked gone the
 				// moment the server restarted even though farmitems.ini held it.
@@ -3628,40 +3636,25 @@ namespace TalesLand
 				}
 				string whoNick = who != null && !string.IsNullOrEmpty(who.Nickname)
 					? who.Nickname : NicknameOf(db, session.AccountId ?? 0);
-				TlWriter card = TlWriter.Bare(320);
-				card.U32(who != null ? 0 : 1);
-				card.Bytes(UserInfoBody(db, session, whoNick));
-				byte[] cardBytes = card.Payload();
 
-				// The client's own farm enum (TlOpcodes.Generated.cs in the HK
-				// tree) names 101 GET_USER_INFO, and the 101 reader at 0x952740
-				// walks exactly the same wire fields as the 111 reader at
-				// 0x95515C, so the body above is correct for both.
+				// FROZEN v121 -- 只回 111（一次 UI handoff），彻底移除 farmcard 开关。
 				//
-				// Yet the farm master window still rendered the wrong card while
-				// the very same body sent as 111 (click a friend -> profile)
-				// rendered correctly. The 101 reader targets a different C++
-				// class: every member lands 4 bytes further in than 111's does
-				// (level +0x74 vs +0x70, look +0x7C vs +0x78, game block +0xA4
-				// vs +0xA0 ...), and it never reads the trailing profile block.
-				// That class is not the one the master window paints from.
+				// 实测日志（2026-12-05 18:23:53 起，用户每次点农场主）：
+				//   FARMREQ(333) op=100 rem=4 hex=02-00-00-00
+				//   SEND len=281 FF-4E-01-65...   (= 9153 op101)
+				//   SEND len=274 6F-00-00-00...   (= 9153 op111)
+				// 两个包各走一次 vtbl+0x12C handoff，但对象不同（字节码实证）：
+				//   farm101 处理器 0x952740 @0x952897 -> [esi+0xA998]（农场 UI）
+				//   op111  处理器 0x95515C @0x9552AB -> [esi+0xA994]（主 UI）
+				// 两个不同对象 = 两次打开童话书 = 用户所见「拉两次书才看到农场主」。
+				// 0x6E5120 构造的资料结构两条路径完全相同；用户实测 111 那条路
+				// （点好友看资料卡）正确，因此只发 111：一次 handoff、一次书。
 				//
-				// So also answer with a plain 111, which is the packet the
-				// working profile card already uses. friendopt.ini:
-				//   farmcard=both (default) | 101 | 111
-				string cardMode = FriendOpt("farmcard", "both");
-				if (cardMode == "101" || cardMode == "both")
-				{
-					Send(stream, link, FarmWrap(101, cardBytes));
-				}
-				if (cardMode == "111" || cardMode == "both")
-				{
-					Send(stream, link, UserInfo(db, session, whoNick));
-				}
+				// 服务端本分支此前同时发 101 + 111（friendopt.ini farmcard=both），
+				// 该键 v121 起删除；写进 ini 无效。
+				Send(stream, link, UserInfo(db, session, whoNick));
 				TlLog.Info("farm user card req=" + wantNum + " -> '" + whoNick
-					+ "' id=" + (who != null ? who.Id : 0) + " mode=" + cardMode
-					+ " len=" + cardBytes.Length
-					+ " hex=" + HexOf(cardBytes, 0, 120));
+					+ "' id=" + (who != null ? who.Id : 0) + " via op111 only");
 				return;
 			}
 			if (farmOp == 724)
@@ -3728,59 +3721,30 @@ namespace TalesLand
 			TlCharacter me = Current(db, session);
 			if (kind == (int)TlMyRoomPacket.GET_CHARACTER_LIST_REQ)
 			{
-				// v27: this reply is the last thing the client receives before it
-				// dies on the park-clown -> my farm path:
-				//   17:02:45 lobby  leave room -> myroom kind 0 -> room gear items
-				//                   -> enter channel            (fine)
-				//   17:03:08 farm   myroom kind 0 -> nothing, socket closed
-				// No "leave room" precedes the farm one, so the client rebuilds
-				// its avatar while still inside the lobby channel -- a different
-				// code path from the normal one. The list contents are therefore
-				// the only variable left, and they are selectable:
-				//
-				//   all   = [BaseModelId] + 201..205 item ids   (current default)
-				//   base  = [BaseModelId] only
-				//   model = [ModelId] only   <- the model actually being worn
-				//
-				// BaseModelId is the character SLOT number (1 here) while
-				// ModelId is the real avatar model (202). If the client feeds
-				// this list straight into the model loader, a slot number there
-				// is garbage.
-				string charMode = FriendOpt("charlist", "all");
+				// 角色列表 = BaseModelId + 角色物品 fdCharacter(201..205)。
+				// fdCharacter 是角色「物品」的 id，不是模型 id。
 				List<int> nums = new List<int>();
-				if (charMode == "model")
+				if (me != null && me.BaseModelId > 0)
 				{
-					if (me != null && me.ModelId > 0)
+					nums.Add(me.BaseModelId);
+				}
+				List<int> period = new List<int>();
+				if (me != null)
+				{
+					foreach (TlItem it in me.Items)
 					{
-						nums.Add(me.ModelId);
+						if (it.FdCharacter >= 201 && it.FdCharacter <= 205 && !period.Contains(it.FdCharacter))
+						{
+							period.Add(it.FdCharacter);
+						}
 					}
 				}
-				else
+				period.Sort();
+				foreach (int id in period)
 				{
-					if (me != null && me.BaseModelId > 0)
+					if (!nums.Contains(id))
 					{
-						nums.Add(me.BaseModelId);
-					}
-					if (me != null && charMode != "base")
-					{
-						// The extra entries below are fdCharacter ids of character
-						// ITEMS (201..205), not necessarily usable model ids.
-						List<int> period = new List<int>();
-						foreach (TlItem it in me.Items)
-						{
-							if (it.FdCharacter >= 201 && it.FdCharacter <= 205 && !period.Contains(it.FdCharacter))
-							{
-								period.Add(it.FdCharacter);
-							}
-						}
-						period.Sort();
-						foreach (int id in period)
-						{
-							if (!nums.Contains(id))
-							{
-								nums.Add(id);
-							}
-						}
+						nums.Add(id);
 					}
 				}
 				TlWriter body = TlWriter.Bare(16).U8(nums.Count);
@@ -3789,10 +3753,7 @@ namespace TalesLand
 					body.U16(n);
 				}
 				Send(stream, link, MyRoomAck((int)TlMyRoomPacket.GET_CHARACTER_LIST_ACK, body.Payload()));
-				TlLog.Info("myroom kind 0 mode=" + charMode
-					+ " base=" + (me != null ? me.BaseModelId : -1)
-					+ " model=" + (me != null ? me.ModelId : -1)
-					+ " -> character list " + string.Join(",", nums.ConvertAll(n => n.ToString()).ToArray()));
+				TlLog.Info("myroom kind 0 -> character list " + string.Join(",", nums.ConvertAll(n => n.ToString()).ToArray()));
 				return;
 			}
 			if (kind == 5)
@@ -8090,17 +8051,14 @@ namespace TalesLand
 			//
 			// obj+0x00 is the first member of a user-info struct, i.e. the
 			// nickname, and it is filled by the SECOND string on the wire.
-			// The old build wrote the nickname into the first slot, so the
-			// window's name box stayed empty. friendopt.ini:
-			//   uinick=both  (default) nick in both slots - name always shows
-			//   uinick=swap  guild empty, nick in the second slot (clean)
-			//   uinick=all   nick in every string slot, to find out which one
-			//                the window's name box actually reads
-			string nickMode = FriendOpt("uinick", "both");
-			string slotA = nickMode == "swap" ? "" : shown;   // obj+0x1C
-			string slotB = shown;                             // obj+0x00
-			string slotC = nickMode == "all" ? shown : "";    // obj+0x38
-			string slotD = nickMode == "all" ? shown : "";    // obj+0x54
+			// FROZEN v122 -- 原来这里读 friendopt.ini uinick（both/swap/all）。
+			// 三个值实测无差异，固化 both：第一格(slotA)与昵称格(slotB)都写昵称，
+			// 后两格(slotC/D)留空 —— 昵称一定显示，且不往多余格位塞字。
+			// 客户端把第一个字符串读入结构 +0x1C、第二个读入 +0x00（昵称位）。
+			string slotA = shown;                             // obj+0x1C
+			string slotB = shown;                             // obj+0x00  nickname
+			string slotC = "";                                // obj+0x38
+			string slotD = "";                                // obj+0x54
 			int level = ch != null && ch.Experience > 0 ? ch.Experience : 0;
 			int model = ch != null ? ch.ModelId : 0;
 			w.U32(0);                                  // kind = full info
