@@ -508,7 +508,10 @@ namespace TalesLand
         REQUEST_START_COUNTING_CANCEL_ACK = 578,
         UNK_580 = 580,
         START_LOADING_ACK = 582,
-        UNK_583 = 583,
+        // ★ v127 逆向确认：op583 读 1 字节错误码 -> 0x960D2F call [edx+0x8d8]
+        //   -> 0x5A6970 分发 -> code0 人员不足 / code1 未准备 / code2 状态无效 / code3 队伍不匹配。
+        //   这是服务端唯一能指定开局失败文案的通道（op577 不弹窗）。
+        START_GAME_ERROR_ACK = 583,
         END_MESH_LOADING = 585,
         UNK_586 = 586,
         END_LOADING = 588,

@@ -486,7 +486,11 @@ namespace TalesLand
 			public int Index;
 			public string Name;
 			public byte[] Card;
+			// 1..6 = 队伍 A..F；0 = 还没选队（接力赛的左右 Wait / 未点队）。
 			public int Team;
+			// ★ v127：Team 只有 0 时无法区分「选了左/右 Wait」和「从没点过队」，
+			//   而接力赛门禁必须知道谁"没入队伍"。sub552 只要收到 1..20 任一选码就置真。
+			public bool TeamPicked;
 			public bool Ready;
 		}
 
@@ -502,6 +506,11 @@ namespace TalesLand
 			public bool Item;
 			public int Map;
 			public int Master;
+			// ★ v127：接力赛门禁需要判断"游戏房人数是否已经达到队伍需求"。
+			//   客户端建房时只给了 max，没给"每队几人"。这里在接力赛房间里
+			//   记录一次观察到的最大应到人数（见 RelayExpectedOf），
+			//   一旦有队伍凑满就锁定，避免玩家陆续进出时反复改变口径。
+			public int RelayExpected;
 			public bool Loading;
 			public bool ResultSent;
 			public bool ReturnArmed;
@@ -1759,6 +1768,277 @@ namespace TalesLand
 			TlLog.Info("chat farm " + farmUnique + " auto-closed: owner " + userNum
 				+ " left room " + roomId + " (" + still.Count + " still inside)");
 		}
+
+		// ==================================================================
+		// ★ v127 -- 开局门禁：三种比赛各自独立判定，互不影响
+		//
+		// 分组原则（用户要求）：团体战 / 个人赛 / 接力赛 三个门禁完全分开，
+		// 改坏一个不会连带错掉另外两个。所以这里是三个独立方法，
+		// 由一个只负责"分流"的 CheckStartGate 调用。
+		//
+		// 错误码与客户端文案的对应（反汇编实证，见 sub575 处注释）：
+		//   StartGateNeedMorePlayers = 0 -> 「人員不足です。」
+		//   StartGateNotReady        = 1 -> 「Ready状態の人がいません。」
+		//   StartGateOk              = -1 -> 放行，由调用方发 REQUEST_START_COUNTING_ACK
+		// ==================================================================
+		private const int StartGateErrorOpcode = 583;
+		private const int StartGateOk = -1;
+		private const int StartGateNeedMorePlayers = 0;
+		private const int StartGateNotReady = 1;
+
+		private static int CheckStartGate(GameRoom room, List<Seat> seats, int masterIndex, out string why)
+		{
+			// kind 0 = 8人团体战，1 = 20人个人赛，2 = 接力赛。
+			// （日志实证：三种比赛 make room 的 tread 全是 1，只有 Kind 能区分。）
+			if (room.Kind == 2)
+			{
+				return RelayStartGate(room, seats, masterIndex, out why);
+			}
+			if (room.Kind == 0)
+			{
+				return TeamStartGate(room, seats, masterIndex, out why);
+			}
+			return SoloStartGate(room, seats, masterIndex, out why);
+		}
+
+		// ---- 个人赛（kind 1）----------------------------------------------
+		// 规则：
+		//   1) 房里只有房主自己                       -> 人員不足です。
+		//   2) 只有房主 + 另一个玩家，且该玩家没准备   -> Ready状態の人がいません。
+		//   3) 房主 + 其他玩家全部按了准备             -> 开始
+		// 房主点开始即视为已准备（客户端"开始"按钮就是房主的准备）。
+		private static int SoloStartGate(GameRoom room, List<Seat> seats, int masterIndex, out string why)
+		{
+			int players = seats.Count;
+			if (players < 2)
+			{
+				why = "solo insufficient players=" + players;
+				return StartGateNeedMorePlayers;
+			}
+			string notReady = UnreadyOthers(seats, masterIndex);
+			if (notReady != null)
+			{
+				why = "solo not ready " + notReady + " players=" + players;
+				return StartGateNotReady;
+			}
+			why = null;
+			return StartGateOk;
+		}
+
+		// ---- 团体战（kind 0）----------------------------------------------
+		// 规则：
+		//   1) 房里只有房主自己 -> 人員不足です。
+		//   2) 房里只有房主 + 一个玩家，且这个玩家和房主选了同一个队伍
+		//      -> 人数不够（没有第二支队伍，没法开团体战）-> 人員不足です。
+		//   3) 有人没准备 -> Ready状態の人がいません。
+		//   4) 其他人都准备了 -> 开始
+		//
+		// ★ 团队分组修复（v126 起并入 v127）：
+		//   以前 sub575 从不读 Seat.Ready（全源码只有 sub543 写它），
+		//   导致后续玩家进房不按准备房主也能开始。这里补上。
+		private static int TeamStartGate(GameRoom room, List<Seat> seats, int masterIndex, out string why)
+		{
+			int players = seats.Count;
+			if (players < 2)
+			{
+				why = "team insufficient players=" + players;
+				return StartGateNeedMorePlayers;
+			}
+			// 只有两个人时，若都挤在同一队，等于没有对手队 -> 人数不足。
+			if (players == 2)
+			{
+				Seat master = FindSeat(seats, masterIndex);
+				Seat other = null;
+				foreach (Seat seat in seats)
+				{
+					if (seat.Index != masterIndex)
+					{
+						other = seat;
+						break;
+					}
+				}
+				bool sameTeam = master != null && other != null
+					&& master.Team != 0 && master.Team == other.Team;
+				if (sameTeam)
+				{
+					why = "team insufficient same team " + master.Team + " players=" + players;
+					return StartGateNeedMorePlayers;
+				}
+			}
+			string notReady = UnreadyOthers(seats, masterIndex);
+			if (notReady != null)
+			{
+				why = "team not ready " + notReady + " players=" + players;
+				return StartGateNotReady;
+			}
+			why = null;
+			return StartGateOk;
+		}
+
+		// ---- 接力赛（kind 2）----------------------------------------------
+		// 规则（v132，按「现实接力赛」口径 · 用户给出的四行场景为准）：
+		//   1) 房里只有房主自己 -> 人員不足です。
+		//   2) 实际凑出的队伍数 < 2 -> 人員不足です。（至少两个队伍才能开赛）
+		//   3) 队伍数够了，但房里还有人没选队伍（TeamPicked == false）
+		//      -> Ready状態の人がいません。（他还没就位，先让他入队）
+		//   4) 已开的队伍里只要有一队没凑满 RelayTeamSize 人
+		//      -> 人員不足です。（1 人 1 队跑不起来，也是不平衡）
+		//   5) 以上全过，除房主外都按了准备 -> 开始
+		//
+		// 判定顺序很关键：3 在 4 之前。这样
+		//   A1+B1+另有2人未选队 -> Ready（还没入队）
+		//   A2+B2（都入队但都不足 3 人）-> 人員不足
+		//   A1+B5（不平衡）-> 人員不足
+		//   A3+B3 全准备 -> 开始
+		// 客户端选队码 3..20 = 6 队 × 3 个棒次，所以单队上限就是 3，
+		// 「每队 >= 3」等价于「每队正好 3」，天然平衡。
+		private const int RelayTeamSize = 3;
+
+		// 接力赛至少需要凑出的队伍数。
+		private const int RelayMinTeams = 2;
+
+		private static int RelayStartGate(GameRoom room, List<Seat> seats, int masterIndex, out string why)
+		{
+			int players = seats.Count;
+			if (players < 2)
+			{
+				why = "relay insufficient players=" + players;
+				return StartGateNeedMorePlayers;
+			}
+			// teamCount[1..6] = A..F 各队人数；pickedTeams = 实际凑出的队伍数。
+			int[] teamCount = new int[7];
+			int unpicked = 0;
+			foreach (Seat seat in seats)
+			{
+				if (seat.TeamPicked && seat.Team >= 1 && seat.Team <= 6)
+				{
+					teamCount[seat.Team]++;
+				}
+				else
+				{
+					unpicked++;
+				}
+			}
+			int pickedTeams = 0;
+			string breakdown = "";
+			for (int t = 1; t <= 6; t++)
+			{
+				breakdown += t + ":" + teamCount[t] + " ";
+				if (teamCount[t] > 0)
+				{
+					pickedTeams++;
+				}
+			}
+			// 规则 2：至少两个队伍。
+			if (pickedTeams < RelayMinTeams)
+			{
+				why = "relay need at least " + RelayMinTeams + " teams, picked=" + pickedTeams
+					+ " teams[" + breakdown.Trim() + "] players=" + players;
+				return StartGateNeedMorePlayers;
+			}
+			// 规则 3（先于满员检查）：还有人没选队伍 -> 未准备。
+			if (unpicked > 0)
+			{
+				why = "relay unpicked=" + unpicked + " teams[" + breakdown.Trim()
+					+ "] players=" + players;
+				return StartGateNotReady;
+			}
+			// 规则 4：已开队伍每队都要凑满 RelayTeamSize 人（1 人 1 队跑不起来）。
+			foreach (Seat seat in seats)
+			{
+				if (seat.TeamPicked && seat.Team >= 1 && seat.Team <= 6
+					&& teamCount[seat.Team] < RelayTeamSize)
+				{
+					why = "relay team " + seat.Team + " only " + teamCount[seat.Team]
+						+ "/" + RelayTeamSize + " teams[" + breakdown.Trim()
+						+ "] players=" + players;
+					return StartGateNeedMorePlayers;
+				}
+			}
+			// 规则 5：除房主外所有入队的人都要按准备。
+			foreach (Seat seat in seats)
+			{
+				if (seat.Index != masterIndex && !seat.Ready)
+				{
+					why = "relay member not ready index " + seat.Index;
+					return StartGateNotReady;
+				}
+			}
+			why = null;
+			return StartGateOk;
+		}
+
+		private static Seat FindSeat(List<Seat> seats, int index)
+		{
+			foreach (Seat seat in seats)
+			{
+				if (seat.Index == index)
+				{
+					return seat;
+				}
+			}
+			return null;
+		}
+
+		// 返回第一个"除房主外还没准备"的座位描述，全准备了返回 null。
+		private static string UnreadyOthers(List<Seat> seats, int masterIndex)
+		{
+			foreach (Seat seat in seats)
+			{
+				if (seat.Index != masterIndex && !seat.Ready)
+				{
+					return "index=" + seat.Index;
+				}
+			}
+			return null;
+		}
+
+		// ==================================================================
+		// ★ v128 -- 个人赛「单人点开始」取证结论（关键，别再盲改）
+		//
+		// 实测日志（20261207_215336_tl.log）：22:12:41 建 kind 1 房，
+		// 到 22:13:25 才出现第一条 room start counting，中间【零条】
+		// room start denied —— 证明个人赛只有房主时，房主点"开始"
+		// 客户端【本地弹窗、根本不发 sub575】。
+		//
+		// 反汇编原因（0x735510，点开始按钮）：
+		//   0x7355D2  mov cl,[esi+0x1b9]   ← survivalmode 开关
+		//   0x7355E0  je  0x735669         ← 开关==0 时【跳过人数检查】
+		//   0x7355DA  mov eax,[eax+0x1e8]  ← 每队人数（单例构造 0x5B9C36 写 9）
+		//   0x7355E6  mov ecx,[edi+0x1108] ← 座位计数
+		//   0x7355ED  cmp ecx,eax-1 / jge  ← 达标同样跳过
+		//   0x7355F1  push 0xb1f93c        ← 人员不足（只有走进去才会弹这句）
+		//   0x735669..0x735673             ← 落到这里弹 Ready 状態
+		// 三个客户端该字段默认全被 xor 清零：
+		//   2011: 0x569B2A xor ebx,ebx → 0x569B44 mov [esi+0x1b9],bl
+		//   2013: 0x6E0604/0x6E0623 按 "true"/"false" 写 [ebp+0x1bd]
+		//   CN  : 0x5E5EA7 mov [esi+0x1bd],bl
+		// 而服务端下发的 settings 里没有 survivalmode 这一行，
+		// 所以 GetUserSystemInfo 取默认 → 开关 0 → 单人时人数检查被跳过。
+		//
+		// 结论：单人时 [room+0x1108]=0，客户端认为"房里没有就绪玩家"，
+		// 所以走 0x735673 弹 FAILED_START_GAME_READY_PLAYER。
+		//
+		// ★ 服务端能做的（v128，已实测取证，不猜）：
+		//   [room+0x1108] 统计的是"座位对象自身的 seat+0x5c 标志"，
+		//   由客户端本地 UI 维护，服务端发的 READY_STATUS(op544) 只是把
+		//   index/ready 交给 [eax+0x840] 虚函数（0x9600A0）由 UI 自行处理，
+		//   不保证会写 seat+0x5c。因此【无法】通过发包把 0x1108 从 0 变 1，
+		//   也就无法让客户端自己说出"人員不足"。
+		//
+		//   唯一可控的是 op583（0x960D11 读码后直接 call [edx+0x8d8]，
+		//   无任何前置状态门），但它是"服务端主动弹窗"，不是"按开始才弹"。
+		//   单人时客户端不发 sub575（实测日志零条 room start denied），
+		//   服务端根本收不到"按下开始"这个事件，所以严格意义上的
+		//   "只剩房主 + 按下开始才提示"在服务端侧【不可实现】。
+		//
+		//   当前采取的行为：单人(人数<2)时【服务端不主动弹任何窗】，
+		//   保持客户端原生表现；>=2 人时由 SoloStartGate 正确回 code0/code1。
+		//   若要让单人按开始弹"人員不足"，需要改客户端
+		//   （把 0x7355D2 的 mov cl,[esi+0x1b9] 改成固定 ; 或绕过
+		//     0x7355E0 的 je 0x735669，强制走人数检查分支）——
+		//   这属于客户端补丁，需另外确认后再做。
+		// ==================================================================
 
 		private static List<int> RoomUsers(int roomId)
 		{
@@ -4709,51 +4989,66 @@ namespace TalesLand
 					TlLog.Info("room start denied index " + index + " master " + master);
 					return;
 				}
-				// 接力赛（tread）房间：至少 2 个队伍各满 3 人才准开始。
-				// 之前这里只检查房主，两个人分别选不同队伍就能开局（实测
-				// 04:53:49 "room start counting -> 2"），与接力赛规则不符。
-				// 队伍来源：sub 552 写入的 Seat.Team（1..6 = A..F，3 个棒次/队）。
+				// ==========================================================
+				// ★ v127 -- 三种比赛的门禁彻底分开（团体战 / 个人赛 / 接力赛）
+				//
+				// 反汇编依据（当前客户端 trgame.exe，md5 0ed742de）：
+				//   点开始函数 0x735510 本地判定，只做两条检查：
+				//     0x7355D2  mov cl,[esi+0x1b9]   房间 setting 开关
+				//     0x7355E6  mov ecx,[edi+0x1108] 座位计数（seat+0x5c != 0 的座位数）
+				//     0x7355ED  cmp ecx,[eax+0x1e8]-1
+				//     0x7355F1  push 0xb1f93c = CANNOT_START_GAME_INSUFFICIENT_PLAYER
+				//     0x735669  mov eax,[edi+0x1108] / test eax,eax
+				//     0x735673  push 0xb3a39c = FAILED_START_GAME_READY_PLAYER
+				//   计数来源 0x735730..0x73578F：遍历 [esi+0x464] 座位数组
+				//     （[esi+0x468] 个数、0x190 步长），跳过空位、跳过 [edi+0x5d]，
+				//     按 [edi+0x5c] 累加到 +0x1108 / +0x110c。
+				//   → 该函数【完全不看队伍、不看 Ready】，所以三种比赛想弹不同
+				//     文案只能靠服务端拒绝 + 下发错误码。
+				//
+				// 错误码通道是关键：op583 handler 0x960D11 读 1 字节：
+				//   0x960D1A call 0x919330（读 1 字节）
+				//   0x960D1F movzx eax,byte [ebp-0x332D0]
+				//   0x960D2F call [edx+0x8d8] → 虚表项 0xb1dfb8 → 0x5A6970
+				// 0x5A6970 是错误码分发（jmp [eax*4+0x5a6a60]）：
+				//   code0 -> 0xb1c770 FAILED_START_GAME_INSUFFICIENT_PLAYER
+				//   code1 -> 0xb1c74c FAILED_START_GAME_UNPREPARED_PLAYER
+				//   code2 -> 0xb1c72c FAILED_START_GAME_INVALID_STATE
+				//   code3 -> 0xb1c71c MISMATCHED_TEAM
+				// 2013 版结构逐字节一致（0x94D824 / 0x94D8A6），证明是原生设计。
+				//
+				// 因此：op577(0x960C73) 只置 [esi+0xab00]=1、不弹窗 → 不能用来提示；
+				//       op583 + code 才是唯一能让客户端弹指定文案的服务端手段。
+				// ==========================================================
+				int gateCode = -1;
+				string gateWhy = null;
+				int gateRoomKind = -1;
 				if (session.RoomId > 0)
 				{
-					bool isRelay = false;
-					int[] teamCount = new int[7]; // 索引 1..6
+					GameRoom gateRoom;
+					List<Seat> gateSeats = null;
 					lock (RoomsLock)
 					{
-						GameRoom room;
-						if (Rooms.TryGetValue(session.RoomId, out room))
+						if (Rooms.TryGetValue(session.RoomId, out gateRoom))
 						{
-							isRelay = room.Tread;
-							foreach (Seat seat in room.Seats)
-							{
-								if (seat.Team >= 1 && seat.Team <= 6)
-								{
-									teamCount[seat.Team]++;
-								}
-							}
+							gateSeats = new List<Seat>(gateRoom.Seats);
+							gateRoomKind = gateRoom.Kind;
 						}
 					}
-					if (isRelay)
+					if (gateSeats != null)
 					{
-						int fullTeams = 0;
-						string breakdown = "";
-						for (int t = 1; t <= 6; t++)
-						{
-							if (teamCount[t] >= 3)
-							{
-								fullTeams++;
-							}
-							breakdown += t + ":" + teamCount[t] + " ";
-						}
-						TlLog.Info("room relay start check teams[" + breakdown.Trim()
-							+ "] full=" + fullTeams);
-						if (fullTeams < 2)
-						{
-							Send(stream, link, new TlWriter((int)TlAgentPacket.REUQEST_CANT_START_COUNTING_ACK).Payload());
-							TlLog.Info("room start denied relay need 2 full teams of 3, got " + fullTeams);
-							return;
-						}
+						gateCode = CheckStartGate(gateRoom, gateSeats, index, out gateWhy);
 					}
 				}
+				if (gateCode >= 0)
+				{
+					// op583：{U8 code}。客户端按 code 选文案并弹窗。
+					Send(stream, link, new TlWriter(StartGateErrorOpcode).U8(gateCode).Payload());
+					TlLog.Info("room start denied " + gateWhy + " kind " + (gateRoomKind)
+						+ " code " + gateCode + " index " + index);
+					return;
+				}
+				// --- end v127 ---
 				byte[] ack = new TlWriter((int)TlAgentPacket.REQUEST_START_COUNTING_ACK).Payload();
 				List<int> users = RoomUsers(session.RoomId);
 				if (users.Count == 0)
@@ -5122,6 +5417,13 @@ namespace TalesLand
 								if (selection >= 3 && selection <= 20)
 								{
 									seat.Team = ((selection - 3) / 3) + 1;
+								}
+								// ★ v127：接力赛门禁要区分「没入队伍」和「选了等待位」，
+								//   所以只要收到 1..20 任一合法选码就记 TeamPicked。
+								//   选 1/2（Wait）时 Team 保持 0，但已"入座选过"。
+								if (selection >= 1 && selection <= 20)
+								{
+									seat.TeamPicked = true;
 								}
 								break;
 							}
