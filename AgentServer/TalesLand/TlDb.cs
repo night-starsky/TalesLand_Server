@@ -1144,6 +1144,8 @@ namespace TalesLand
 		// （若日后做了数据迁移，把 0->2 / 1->5 刷一遍即可，本函数仍然正确。）
 		private static int NormalizePhase(int stored)
 		{
+			// 负数 = 「没有这条记录」，必须原样传出，调用方靠它判断 372 失败。
+			if (stored < 0) return stored;
 			if (stored == 0) return QuestPhase.Accepted;   // 旧：已接取
 			if (stored == 1) return QuestPhase.Completed;  // 旧：已完成
 			if (stored == QuestPhase.Accepted) return QuestPhase.Accepted;
@@ -1203,7 +1205,10 @@ namespace TalesLand
 					}
 				}
 				tx.Commit();
-				return state;
+				// ★ v136：返回归一后的 QuestPhase 值，不是原始 DB 值。
+				//   否则旧数据里的 1（旧「已完成」）会被调用方当成「已接取」，
+				//   导致已完成的旧任务被 371 重置回受注中。
+				return NormalizePhase(state);
 			}
 		}
 

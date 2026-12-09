@@ -611,7 +611,8 @@ namespace TalesLand
 			// 门禁位是客户端进程内存里的东西，进程一退就清零，所以必须每次
 			// 登录重新发一次；用 Session 字段做粒度，而不是按账号落盘。
 			public bool BookRewardSent;
-			public int QuestStateRestoredFor;
+			// v135: 原来的 QuestStateRestoredFor 已删除。它属于「343 时逐条补登
+			// 任务状态」这套机制，而该机制已整体移除（362 行宽修正后不再需要）。
 		}
 
 		private static void Run(NetworkStream stream, string remote, TlDb db)
@@ -2315,14 +2316,12 @@ namespace TalesLand
 				EnsureFarmRowFor((int)auth, name);
 				// Top up hold-item quests here, but do NOT push quest state.
 				//
-				// ENTER_WORLD fires before the client has built its quest manager.
-				// A 344/362 sent this early is parsed into nothing, and setting
-				// QuestStateRestoredFor here also blocked the real restore: the
-				// client's own 343 (GET_QUEST_INFO_EX_REQ) then hit the
-				// already-restored guard and got no reply at all. Live logs showed
-				// only "via=enterworld" and never "via=343".
+				// ENTER_WORLD fires before the client has built its quest manager,
+				// so a 344/362 sent this early is parsed into nothing.
 				//
-				// So: seed items now, leave the state packets to 343.
+				// ★ v135：状态由客户端建好 quest manager 后自己发 361，
+				//   服务端用行宽正确的 362 整表一次交付（见 NewQuestStateBody）。
+				//   这里只播种持有道具。
 				if ((int)auth > 0)
 				{
 					int topped = db.EnsureQuestHoldItems((int)auth);
@@ -2478,9 +2477,44 @@ namespace TalesLand
 			}
 			if (op == (int)TlAgentPacket.GET_NEW_QUEST_STATE_REQ)
 			{
+				// ==========================================================
+				// ★ v137 -- 361 的应答：整表打底 + 单任务包补登（两者都要）
+				//
+				// 为什么整表 362 单独不够（v135 实测证明）：
+				//   0x5CB530 的每一行都会先做一次「客户端本地是否已知」判定
+				//     0x5CB566  lea  ecx,[ebp+4]     ; quest manager 内部容器
+				//     0x5CB571  call 0x5BCC00        ; 查这个任务号
+				//     0x5CB576  test al, al
+				//     0x5CB578  je   0x5CB624        ; 【不在 -> 整行丢弃】
+				//                                   只打 "No NewQuest!!!"，不建节点
+				//   新登录时客户端本地是空的，所以 362 的每一行都被丢掉，
+				//   于是「未完成的也重来、完成的也重来」—— 这就是实测现象。
+				//
+				//   362 只能【更新已知任务】，不能【建立初始状态】。
+				//
+				// 所以这里在 362 之后，再逐条补发不经过该闸门的单任务包：
+				//   已完成 -> 380 COMPLETE_NEW_QUEST_OK
+				//             分发表 0x963E38[380] = 0x95E699 -> call [edx+0x1FC]
+				//             -> 0x5C71A0 onRecvCompleteNewQuestOK
+				//             0x5C723A call 0x5C62e0  树里没有就【插入】
+				//             0x5C7246 mov [eax],5    写入 internal 5 = 完了
+				//   未完成 -> 371 START_NEW_QUEST_OK
+				//             分发表 0x963E38[371] = 0x95E49C -> call [edx+0x1DC]
+				//             走的是接取链路，同样会建节点
+				//   这两条都【不经过 0x5BCC00】，能对空管理器建出初始状态。
+				//
+				// 时机说明：361 是客户端 quest manager 建好后【自己发】的查询，
+				//   与「是否走进主公园」无关，所以这不是 v80 那种「进某处才补登」。
+				// ==========================================================
 				List<TlQuestState> rows = db.QuestStates(session.AccountId ?? 0);
+				byte[] body = NewQuestStateBody(rows);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_NEW_QUEST_STATE_OK)
-					.Bytes(QuestStateBody(rows, false)).Payload());
+					.Bytes(body).Payload());
+				int pushed = PushQuestSeeds(stream, link, rows);
+				TlLog.Info("quest state 362 user=" + (session.AccountId ?? 0)
+					+ " rows=" + rows.Count + " bytes=" + body.Length
+					+ " seeds=" + pushed
+					+ " body=" + BitConverter.ToString(body).Replace("-", ""));
 				return;
 			}
 			if (op == (int)TlAgentPacket.GET_NEW_QUEST_ACCUMULABLE_POINT_REQ)
@@ -2570,8 +2604,28 @@ namespace TalesLand
 					TlLog.Warn("quest start rejected user=" + userNum + " quest=" + quest);
 					return;
 				}
-				// 371 = START_NEW_QUEST_OK. state==1 means it was already completed;
-				// echo the same OK so the client keeps its row instead of clearing it.
+				// ★ v136 -- 已完成的任务再收到 370 时，绝不能回 371。
+				//
+				// 371 (START_NEW_QUEST_OK) 在客户端 = 「这条任务刚被接取」，
+				// 会把它置成 wire1 受注中，直接抹掉「完了」。
+				// 实测日志（20261209_222735）：
+				//     22:35:50.760  362 rows=3 quest1=wire4(完了)
+				//     22:35:50.850  quest start stored quest=1 state=5
+				// 客户端刚拿到「完了」，转头又来 370，我们回 371，
+				// 于是界面被重置成受注中 —— 这就是「重登后状态被重置」。
+				//
+				// 已完成的处理：回 380 (COMPLETE_NEW_QUEST_OK)。
+				// 0x5C71A0 onRecvCompleteNewQuestOK 是 find-or-INSERT，
+				// 对已存在的行写入 internal 5（完了），不会降级。
+				if (state == QuestPhase.Completed)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK)
+						.U32((uint)quest).Payload());
+					TlLog.Info("quest start ignored (already completed) user=" + userNum
+						+ " quest=" + quest + " state=" + state);
+					return;
+				}
+				// 371 = START_NEW_QUEST_OK（受注中/遂行中，正常接取路径）
 				Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK).U32(quest).Payload());
 				TlLog.Info("quest start stored user=" + userNum + " quest=" + quest + " state=" + state);
 				return;
@@ -2971,20 +3025,16 @@ namespace TalesLand
 				// 就是这份「已完成任务」列表；恒回 0 等于告诉客户端
 				// 「你一个任务都没做完」，所以任务 100
 				// 「テイルズブックの支給を受ける」永远不算完成，书也就永远灰色。
-				// 格式：U32 count + count × 24 字节，详见 QuestStateBody。
+				// 格式：U32 count + count × 24 字节（6 dword/行），详见 QuestInfoBody。
+				// 注意：343/344 是 24 字节行，与 361/362 的 16 字节行【不同】，
+				// 反汇编依据见 QuestInfoBody 上方注释。
 				int questOwner = session.AccountId ?? 0;
 				List<TlQuestState> questRows = db.QuestStates(questOwner);
 				Send(stream, link, new TlWriter((int)TlAgentPacket.GET_QUEST_INFO_EX_OK)
-					.Bytes(QuestStateBody(questRows, true)).Payload());
-				if (questOwner > 0 && session.QuestStateRestoredFor != questOwner)
-				{
-					// 343 是客户端 quest manager 建好后的请求（进主公园），
-					// 在这里用真实链路包逐条恢复任务状态（见 PushQuestStates）。
-					int pushed = PushQuestStates(stream, link, questRows);
-					session.QuestStateRestoredFor = questOwner;
-					TlLog.Info("quest restore user=" + questOwner + " rows=" + questRows.Count
-						+ " pushed=" + pushed + " via=343");
-				}
+					.Bytes(QuestInfoBody(questRows)).Payload());
+				// ★ v135：这里不再补推任何单任务包。
+				// 状态由 361->362 的整表在 quest manager 建好后一次性交付
+				// （见 GET_NEW_QUEST_STATE_REQ 分支），与玩家是否走进主公园无关。
 
 				// Preserve the separate V68 TalesBook unlock path. Ordinary task
 				// accepts and completions are processed by their own request handlers.
@@ -5876,9 +5926,9 @@ namespace TalesLand
 		// Wire state encoding, read straight out of the client's own mapper
 		// 0x5C2750 (reached from 0x5C6C00's jump table):
 		//
-		//     wire 1 -> internal 2 = 受注中   (what 372 onRecvStartNewQuestOK writes)
+		//     wire 1 -> internal 2 = 受注中   (what 371 onRecvStartNewQuestOK writes)
 		//     wire 2 -> internal 4 = 放棄済み (what onRecvGiveUpNewQuestOK writes)
-		//     wire 3 -> internal 3 = ?
+		//     wire 3 -> internal 3 = 遂行中   (v135 确认，非「?」)
 		//     wire 4 -> internal 5 = 完了     (what 380 onRecvCompleteNewQuestOK writes)
 		//     other  -> 0 = 未受注, and the client REMOVES the row
 		//
@@ -5891,61 +5941,34 @@ namespace TalesLand
 		//   GIVE_UP_NEW_QUEST_OK is accurate: pushing it makes the client pop
 		//   the abandon-quest dialog and drop the row. Verified by live test.
 		//
-		// ★ Do not push this from ENTER_WORLD either. That handler runs before
+		// ★ Do not push state from ENTER_WORLD either. That handler runs before
 		//   the client builds its quest manager, so the packets are parsed into
-		//   nothing, and marking the session restored there also swallowed the
-		//   client's own 343 request. State is delivered on 343 only.
+		//   nothing.
+		//
+		// ★ v135 更正：状态【不是】只在 343 交付。361->362 才是客户端
+		//   quest manager 建好后自己发来的状态查询，行宽修正后它能一次
+		//   交付完整状态，与是否进主公园无关。见 NewQuestStateBody 上方。
 		// ==================================================================
-		private static byte[] QuestStateBody(List<TlQuestState> rows, bool info)
-		{
-			int count = rows.FindAll(row => row.QuestNum != BookQuestNum).Count + (info ? 1 : 0);
-			TlWriter w = TlWriter.Bare(4 + count * 24).U32(count);
-			if (info) w.U32(BookQuestNum).U32(1).U32(0).U32(4).U32(0).U32(0);
-			foreach (TlQuestState row in rows)
-			{
-				if (row.QuestNum == BookQuestNum) continue;
-				// v134：按真实状态映射 wire 值（1=受注中 3=遂行中 4=完了）。
-				// 老代码把所有未完成行都写死 1，遂行中的任务会被显示成刚接取。
-				int wire = QuestPhase.WireOf(row.Phase);
-				if (wire == 0) continue; // 未受注的行不该出现在整表里
-				w.U32(row.QuestNum).U32(Math.Max(1, row.QuestType)).U32(0)
-					.U32((uint)wire).U32(0).U32(0);
-			}
-			return w.Payload();
-		}
-
-		// 逐条恢复任务状态。整表包 344/362 的 applier 依赖客户端本地任务定义表，
-		// 而私服客户端没有这张表，整表包无法生效；因此改用客户端真实链路的单任务包。
+		// ==================================================================
+		// ==================================================================
+		// ★ v137 -- 单任务种子包（配合 362 使用，不替代它）
 		//
-		// ★ v134 -- 恢复用 380 而不是 374。
+		// 背景见 361 分支：362 的每一行会被 0x5CB578 的「本地已知」判定挡住，
+		// 对空 quest manager 无效。这两个包不经过该判定：
+		//   380 -> 0x95E699 -> [edx+0x1FC] -> 0x5C71A0 (find-or-INSERT, 写 5)
+		//   371 -> 0x95E49C -> [edx+0x1DC] -> onRecvStartNewQuestOK (接取链路)
 		//
-		//   v80 对已完成的行推 374，但本文件另一处注释（见 QuestStateBody 上方）
-		//   明确写过「NEVER answer a state restore with 374，会让客户端弹放弃窗
-		//   并丢行」。这两条互相矛盾，而 374 的真实语义取决于 0x5C71A0 分支，
-		//   我没有拿到能排除歧义的直接字节证据，因此不走这条有争议的路。
-		//
-		//   380 (COMPLETE_NEW_QUEST_OK) 的语义没有歧义：
-		//     主分发表 0x963E38 第 380 项 = 0x95E699
-		//     0x95E699 lea eax,[ebp-0x33ca4] / push eax / call 0x920270  ; 解析
-		//     0x95E6B6 call [edx+0x1FC]                                   ; 分发
-		//   而 0x5C71A0 (onRecvCompleteNewQuestOK) 是 find-or-INSERT：
-		//     0x5C71D3 call 0x5C2650   取当前状态
-		//     0x5C71D8 cmp eax,0xa     -> 走另一支
-		//     0x5C71E5 cmp eax,0xc     -> 走另一支
-		//     0x5C723A call 0x5C62e0   树里没有就插入节点
-		//     0x5C7246 mov [eax],5     写入 internal 5 = 完了
-		//   即：对不存在的行会插入并置 5，正是「恢复完成态」需要的行为。
-		//
-		//   已完成 -> 380（置 5 = 完了）
-		//   遂行中 -> 371（受注中），有进度则再补 376 条件回填
-		//   361（登录早期）只回 362 维持查询响应、不推通知包；状态在 343（进主公园）
-		//   时恢复，通知弹窗也只在此时出现一次。
-		private static int PushQuestStates(NetworkStream stream, TlLink link, List<TlQuestState> rows)
+		// 只发「有状态」的行（wire != 0），童话书那条固定行不在此列
+		// （它由 344 的固定行 + SendBookUnlock 的 512 负责）。
+		// ==================================================================
+		private static int PushQuestSeeds(NetworkStream stream, TlLink link, List<TlQuestState> rows)
 		{
 			int pushed = 0;
 			foreach (TlQuestState row in rows)
 			{
 				if (row.QuestNum <= 0 || row.QuestNum == BookQuestNum) continue;
+				int wire = QuestPhase.WireOf(row.Phase);
+				if (wire == 0) continue;
 				if (row.Phase == QuestPhase.Completed)
 				{
 					Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK)
@@ -5960,6 +5983,100 @@ namespace TalesLand
 			}
 			return pushed;
 		}
+
+		// ==================================================================
+		// ★ v135 -- 344 与 362 是两种不同的包，行宽不同，不能共用一个函数
+		//
+		// 反汇编实证（trgame.exe md5 0ed742de）：
+		//
+		//   344 的 applier 内部 0x95DE2E 调 0x921480：
+		//       0x921480  8B 54 24 04    mov edx,[esp+4]
+		//       0x921484  8B 01          mov eax,[ecx]
+		//       0x921486  6A 18          push 0x18          <-- 24 字节
+		//       0x921488  52             push edx
+		//       0x921489  FF 50 0C       call [eax+0xc]
+		//     每行 24 字节（6 个 dword），与旧实现一致。
+		//
+		//   362 的 applier 内部 0x95E243 调 0x921490：
+		//       0x921490  8B 54 24 04    mov edx,[esp+4]
+		//       0x921494  8B 01          mov eax,[ecx]
+		//       0x921496  6A 10          push 0x10          <-- 16 字节
+		//       0x921498  52             push edx
+		//       0x921499  FF 50 0C       call [eax+0xc]
+		//     每行 16 字节（4 个 dword）。旧实现按 24 字节发，
+		//     从第二行起全部错位 —— 这就是必须靠 343 逐条补登的根因。
+		//
+		//   362 的行字段偏移由 applier 0x5CB530 逐条读出：
+		//       0x5CB550  mov  esi,[edi+0x10]     ; 树键 = questNum
+		//       0x5CB553  lea  ecx,[edi+0x18]     ; body 起点
+		//       0x5CB556  mov  edx,[ecx+0x00]     ; +0x00
+		//       0x5CB558  mov  ebx,[ecx+0x04]     ; +0x04 ★ 状态
+		//       0x5CB55B  mov  eax,[ecx+0x08]     ; +0x08
+		//       0x5CB55E  mov  ecx,[ecx+0x0C]     ; +0x0C
+		//       0x5CB58B  cmp  ebx,1              ; 用 +0x04 与 1 比较
+		//       0x5CB619  push ebx
+		//       0x5CB61D  call 0x5C6C00           ; setNewQuestState(q, +0x04)
+		//   而 0x5C6C00 内部自带 wire->internal 映射（0x5C6C14 jmp [ecx*4+0x5C6ccc]，
+		//   目标 0x5C6C1B/22/29/30 分别 mov eax,2/4/3/5），
+		//   所以 +0x04 收的是 wire 值（1=受注中 3=遂行中 4=完了），不是内部值。
+		//
+		//   跨版本复核（同一对读取原语的字节模式在三个独立版本中一致）：
+		//     Talesland - 複製  0ed742de  read4=0x920270  read16=0x921490
+		//     TR_HK / TR2012  d84591f4  read4=0x411770  read16=0x414b80
+		//     TR2012_CN       78479824  read4=0xa38210  read16=0xa381e0
+		// ==================================================================
+
+		// 344 GET_QUEST_INFO_EX_OK：24 字节行（6 dword）
+		private static byte[] QuestInfoBody(List<TlQuestState> rows)
+		{
+			// ★ 先筛出真正要写的行，再按实际条数写 count。
+			//   旧写法用「排除童话书后的行数 + 1」算 count，但循环里又会
+			//   跳过 wire==0 的行，declared count > 实际行数，
+			//   客户端按 count 读会越界拿到垃圾行。这里改成两遍：先过滤再写。
+			List<TlQuestState> list = rows.FindAll(
+				row => row.QuestNum != BookQuestNum && QuestPhase.WireOf(row.Phase) != 0);
+			int count = list.Count + 1; // +1 = 童话书固定行
+			TlWriter w = TlWriter.Bare(4 + count * 24).U32(count);
+			// 童话书固定行：questNum=100, type=1, 0, state=4(完了), 0, 0
+			w.U32(BookQuestNum).U32(1).U32(0).U32(4).U32(0).U32(0);
+			foreach (TlQuestState row in list)
+			{
+				w.U32(row.QuestNum).U32(Math.Max(1, row.QuestType)).U32(0)
+					.U32((uint)QuestPhase.WireOf(row.Phase)).U32(0).U32(0);
+			}
+			return w.Payload();
+		}
+
+		// 362 GET_NEW_QUEST_STATE_OK：16 字节行（4 dword），状态在 +0x04
+		private static byte[] NewQuestStateBody(List<TlQuestState> rows)
+		{
+			List<TlQuestState> list = rows.FindAll(
+				row => row.QuestNum != BookQuestNum && QuestPhase.WireOf(row.Phase) != 0);
+			TlWriter w = TlWriter.Bare(4 + list.Count * 16).U32(list.Count);
+			foreach (TlQuestState row in list)
+			{
+				w.U32(row.QuestNum)
+					.U32((uint)QuestPhase.WireOf(row.Phase))
+					.U32(0)
+					.U32(0);
+			}
+			return w.Payload();
+		}
+
+		// ==================================================================
+		// ★ v135 -- 补登机制已整体移除，不要再加回来。
+		//
+		// v80..v134 的做法是：登录后不依赖整表，改为在 343（进主公园）时
+		// 逐条推 374/380/371 来「补登」状态。它存在的前提是「整表包不可用」，
+		// 而这个前提是错的 —— 真正的原因是行宽不匹配：
+		//
+		//   362 的 applier 0x95E243 走 0x921490 -> push 0x10，每行 16 字节；
+		//   而旧代码用同一个函数给 361 回了 24 字节行，从第二行起全部错位。
+		//
+		// 现在 362 用 NewQuestStateBody（16 字节行、状态在 +0x04），
+		// 344 用 QuestInfoBody（24 字节行），客户端在 quest manager 建好后
+		// 自己问 361 就能拿到完整状态，与玩家是否走进主公园无关。
+		// ==================================================================
 
 
 		// ------------------------------------------------------------------
