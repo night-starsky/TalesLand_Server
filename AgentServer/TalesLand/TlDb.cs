@@ -6,11 +6,77 @@ using MySql.Data.MySqlClient;
 
 namespace TalesLand
 {
+	// ==================================================================
+	// ★ v134 -- 一次性任务的真实状态机（替掉 v80 的 bool Completed）
+	//
+	// v80 把状态压成一个 bool，DB 只能存 0/1，表达不了客户端的三种状态。
+	// 客户端的 wire -> internal 映射器 0x5C2750 已逐条读出（字节实证）：
+	//
+	//     0x5C2750  mov ecx,[esp+4]      ; wire
+	//     0x5C2754  xor eax,eax          ; 默认 0
+	//     0x5C2756  dec ecx              ; wire-1
+	//     0x5C2757  cmp ecx,3
+	//     0x5C275A  ja  0x5C2780         ; wire>4 -> 返回 0，客户端【删行】
+	//     0x5C275C  jmp [ecx*4+0x5C2784]
+	//     跳转表 0x5C2784 = 0x5C2763 / 0x5C276B / 0x5C2773 / 0x5C277B
+	//       0x5C2763 -> mov eax,2        wire 1 = 受注中
+	//       0x5C276B -> mov eax,4        wire 2 = 放棄済み
+	//       0x5C2773 -> mov eax,3        wire 3 = 遂行中
+	//       0x5C277B -> mov eax,5        wire 4 = 完了
+	//
+	// 也就是说内部值域是 {0,2,3,4,5}，DB 直接存内部值，比存 wire 更不容易错。
+	// ==================================================================
+	internal static class QuestPhase
+	{
+		// 未受注 / 客户端会删行
+		public const int None = 0;
+
+		// 受注中（客户端 internal 2，wire 1）
+		public const int Accepted = 2;
+
+		// 遂行中（客户端 internal 3，wire 3）
+		public const int Progress = 3;
+
+		// 放棄済み（客户端 internal 4，wire 2）。服务端不使用，仅占位。
+		public const int GivenUp = 4;
+
+		// 完了（客户端 internal 5，wire 4）—— UI 上的「完成」
+		public const int Completed = 5;
+
+		// internal -> wire（写 344/362 整表行、374 状态包时用）
+		public static int WireOf(int phase)
+		{
+			if (phase == Accepted) return 1;
+			if (phase == GivenUp) return 2;
+			if (phase == Progress) return 3;
+			if (phase == Completed) return 4;
+			return 0;
+		}
+
+		// wire -> internal（读客户端/历史数据时用）
+		public static int PhaseOf(int wire)
+		{
+			if (wire == 1) return Accepted;
+			if (wire == 2) return GivenUp;
+			if (wire == 3) return Progress;
+			if (wire == 4) return Completed;
+			return None;
+		}
+	}
+
 	internal sealed class TlQuestState
 	{
 		public int QuestNum;
 		public int QuestType;
-		public bool Completed;
+
+		// 客户端内部状态值，取 QuestPhase 里的常量。
+		// 旧字段 Completed 保留为只读派生属性，避免已冻结逻辑大改。
+		public int Phase;
+
+		public bool Completed
+		{
+			get { return Phase == QuestPhase.Completed; }
+		}
 	}
 
 	public sealed class TlItem
@@ -1021,7 +1087,10 @@ namespace TalesLand
 			}
 			using (MySqlConnection c = Open())
 			using (MySqlCommand cmd = new MySqlCommand(
-				"SELECT `fdQuestNum` FROM `tbluserquest` WHERE `fdUserNum`=@u AND `fdState`>=1 ORDER BY `fdQuestNum`", c))
+				// v134：只能用「已完成」的值域，不能再用 fdState>=1。
+				// 旧值 1 = 完成；新值 5 = 完了。2/3 是受注中/遂行中，必须排除。
+				"SELECT `fdQuestNum` FROM `tbluserquest` WHERE `fdUserNum`=@u " +
+				"AND (`fdState` = 1 OR `fdState` = 5) ORDER BY `fdQuestNum`", c))
 			{
 				cmd.Parameters.AddWithValue("@u", userNum);
 				using (MySqlDataReader rd = cmd.ExecuteReader())
@@ -1050,11 +1119,38 @@ namespace TalesLand
 				{
 					while (rd.Read())
 					{
-						rows.Add(new TlQuestState { QuestNum = ToInt(rd, 0), Completed = ToInt(rd, 1) >= 1, QuestType = ToInt(rd, 2) });
+						rows.Add(new TlQuestState
+						{
+							QuestNum = ToInt(rd, 0),
+							// fdState 现在存的是客户端内部值（见 QuestPhase）。
+							// 历史数据里 1 代表「已接取」，与 Accepted(2) 不同，
+							// 这里做一次归一：1 -> Accepted。
+							Phase = NormalizePhase(ToInt(rd, 1)),
+							QuestType = ToInt(rd, 2)
+						});
 					}
 				}
 			}
 			return rows;
+		}
+
+		// fdState 的历史与新语义（两者【值域不重叠】，所以映射无歧义）：
+		//
+		//   旧（v53..v133）：0 = 已接取，        1 = 已完成
+		//   新（v134 起） ：2 = 受注中，3 = 遂行中，5 = 完了
+		//
+		// 新代码从不写 0/1，所以见到 0 一定是旧「已接取」，见到 1 一定是
+		// 旧「已完成」。这里按此归一，不需要提前跑 SQL 迁移。
+		// （若日后做了数据迁移，把 0->2 / 1->5 刷一遍即可，本函数仍然正确。）
+		private static int NormalizePhase(int stored)
+		{
+			if (stored == 0) return QuestPhase.Accepted;   // 旧：已接取
+			if (stored == 1) return QuestPhase.Completed;  // 旧：已完成
+			if (stored == QuestPhase.Accepted) return QuestPhase.Accepted;
+			if (stored == QuestPhase.Progress) return QuestPhase.Progress;
+			if (stored == QuestPhase.Completed) return QuestPhase.Completed;
+			if (stored == QuestPhase.GivenUp) return QuestPhase.GivenUp;
+			return QuestPhase.None;
 		}
 
 		// Repeated starts resume the stored state, never undo completion.
@@ -1064,14 +1160,17 @@ namespace TalesLand
 			using (MySqlConnection c = Open())
 			using (MySqlTransaction tx = c.BeginTransaction())
 			{
+				int inserted;
 				using (MySqlCommand write = new MySqlCommand(
+					// v134：新接取写 Accepted(2)，不再写 0。重复接取保持原状态不变。
 					"INSERT INTO tbluserquest (fdUserNum,fdQuestNum,fdState,fdCompleteDateTime) " +
-					"SELECT @u,@q,0,NULL FROM DUAL WHERE EXISTS (SELECT 1 FROM essennewquest WHERE fdQuestNum=@q) " +
+					"SELECT @u,@q,2,NULL FROM DUAL WHERE EXISTS (SELECT 1 FROM essennewquest WHERE fdQuestNum=@q) " +
 					"ON DUPLICATE KEY UPDATE fdState=tbluserquest.fdState", c, tx))
 				{
 					write.Parameters.AddWithValue("@u", userNum);
 					write.Parameters.AddWithValue("@q", questNum);
-					write.ExecuteNonQuery();
+					// 1 = 新插入；2 = 命中重复键（已存在）；0 = 任务号不存在
+					inserted = write.ExecuteNonQuery();
 				}
 				int state;
 				using (MySqlCommand read = new MySqlCommand(
@@ -1082,7 +1181,8 @@ namespace TalesLand
 					object value = read.ExecuteScalar();
 					state = value == null || value == DBNull.Value ? -1 : Convert.ToInt32(value);
 				}
-				if (state == 0)
+				// 只有「本次新插入」才播种持有道具，避免每次重登重复发。
+				if (inserted == 1)
 				{
 					// condType=22 quests complete by HOLDING an item, and the client
 					// never reports porting it in. Seed the required items when the
@@ -1107,25 +1207,31 @@ namespace TalesLand
 			}
 		}
 
+		// 返回【变更前】的状态（QuestPhase 值），-1 表示没有接取记录。
+		// 调用方据此判断这次是否真的发生了「接取 -> 完成」的跃迁，
+		// 只有跃迁才需要下发奖励（512），重复完成不再重复发奖。
 		internal int FinishAcceptedQuest(int userNum, int questNum)
 		{
 			if (userNum <= 0 || questNum <= 0) return -1;
 			using (MySqlConnection c = Open())
 			using (MySqlTransaction tx = c.BeginTransaction())
 			{
-				int state;
+				int raw;
 				using (MySqlCommand read = new MySqlCommand(
 					"SELECT fdState FROM tbluserquest WHERE fdUserNum=@u AND fdQuestNum=@q FOR UPDATE", c, tx))
 				{
 					read.Parameters.AddWithValue("@u", userNum);
 					read.Parameters.AddWithValue("@q", questNum);
 					object value = read.ExecuteScalar();
-					state = value == null || value == DBNull.Value ? -1 : Convert.ToInt32(value);
+					raw = value == null || value == DBNull.Value ? -1 : Convert.ToInt32(value);
 				}
-				if (state == 0)
+				int phase = raw < 0 ? -1 : NormalizePhase(raw);
+				// 只要是「已接取但没完成」的任何状态（含历史 0/1）就推进到 完了(5)。
+				if (phase != -1 && phase != QuestPhase.Completed)
 				{
 					using (MySqlCommand write = new MySqlCommand(
-						"UPDATE tbluserquest SET fdState=1, fdCompleteDateTime=NOW() WHERE fdUserNum=@u AND fdQuestNum=@q AND fdState=0", c, tx))
+						"UPDATE tbluserquest SET fdState=5, fdCompleteDateTime=NOW() " +
+						"WHERE fdUserNum=@u AND fdQuestNum=@q AND fdState<>5", c, tx))
 					{
 						write.Parameters.AddWithValue("@u", userNum);
 						write.Parameters.AddWithValue("@q", questNum);
@@ -1133,7 +1239,21 @@ namespace TalesLand
 					}
 				}
 				tx.Commit();
-				return state;
+				return phase;
+			}
+		}
+
+		// 记录任务进入「遂行中」(3)。客户端发 376 条件检查时调用。
+		internal void MarkQuestProgress(int userNum, int questNum)
+		{
+			if (userNum <= 0 || questNum <= 0) return;
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"UPDATE tbluserquest SET fdState=3 WHERE fdUserNum=@u AND fdQuestNum=@q AND fdState=2", c))
+			{
+				cmd.Parameters.AddWithValue("@u", userNum);
+				cmd.Parameters.AddWithValue("@q", questNum);
+				cmd.ExecuteNonQuery();
 			}
 		}
 

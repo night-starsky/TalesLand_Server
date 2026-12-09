@@ -2654,6 +2654,12 @@ namespace TalesLand
 			if (op == (int)TlAgentPacket.UNK_376)
 			{
 				int quest = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				// v134：376 是客户端在「进行任务」阶段发来的条件检查，
+				// 收到就把这条任务从 受注中(2) 推进到 遂行中(3)。
+				if (quest > 0)
+				{
+					db.MarkQuestProgress(session.AccountId ?? 0, quest);
+				}
 				TlLog.Info("quest condition " + quest);
 				// 377 answers the condition check. Do not fabricate accumulable
 				// points here: 366 is the FAILED variant of that packet.
@@ -3217,7 +3223,15 @@ namespace TalesLand
 				// uses it to refresh the manager and repaint the book icon, and a
 				// silent second completion leaves the UI stuck on "in progress".
 				Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK).U32(quest).Payload());
-				TlLog.Info("quest completion user=" + userNum + " quest=" + quest + " changed=" + (previous == 0));
+				// ★ v134 第 5 步：真实跃迁（接取->完成）时才下发奖励包 512。
+				//   重复完成不再重复发，避免每次重登都弹「获得奖励」。
+				bool jumped = previous != QuestPhase.Completed;
+				if (jumped)
+				{
+					SendQuestReward(stream, link, session, quest);
+				}
+				TlLog.Info("quest completion user=" + userNum + " quest=" + quest
+					+ " prevPhase=" + previous + " reward=" + (jumped ? "sent" : "skip"));
 				return;
 			}
 			if (op == 85)
@@ -5783,6 +5797,42 @@ namespace TalesLand
 		}
 
 		// ==================================================================
+		// ★ v134 第 5 步 -- 一次性任务完成后下发「获得奖励」包（opcode 512）
+		//
+		// 为什么是 512：客户端的奖励回调是
+		//     CTRNewQuestManager::onRecvInegratedRewardGiveRewardOK
+		//   （字符串 0xB202D0，客户端自己把 Integrated 拼成 Inegrated）
+		// 其分发入口在主分发表 0x963E38 第 512 项 = 0x95FA1A，
+		// 与枚举 INEGRATED_REWARD_GIVE_REWARD_OK = 512 完全对齐。
+		//
+		// 载荷格式（0x95FA1A 起逐条读出，见 IntegratedRewardBody 上方注释）：
+		//     U32 sourceId                  <- 原样转给 UI；这里用任务号，方便区分
+		//     U32 count
+		//     count × 24B RewardInfo
+		// 奖励类型在 0x95FB09 处被逐个比较，其中 0x320(800) 会调 0x59A450
+		// 往门禁字节 [0xCB0DC0+0xAA18] OR 位掩码。
+		//
+		// ★ 为什么这里不读奖励表：
+		//   essennewquest 只有 (fdQuestNum, fdQuestType, fdQuestName, fdOrderType,
+		//   fdOrderObjectNum, fdCompleteNPCNum, fdCanGiveUp) 七个字段，【没有任何
+		//   奖励字段】；奖励定义在客户端 script\usp_newQuest_script_questReward.txt 里，
+		//   服务端拿不到。所以 A 阶段只负责「让客户端弹出奖励并钉上完成」，
+		//   真实道具入库留到 B 阶段（需要先补一张服务端奖励表）。
+		// ==================================================================
+		private static void SendQuestReward(NetworkStream stream, TlLink link, Session session, int questNum)
+		{
+			// 奖励类型 0x320(800) + 数值 0：走 SetFlag 分支但不置任何门禁位，
+			// 作用是让客户端走完「获得奖励」回调（刷新任务管理器、把行钉成完成）。
+			// 童话书那条特例仍由 SendBookUnlock 负责，不走这里，避免位掩码互相影响。
+			byte[] body = IntegratedRewardBody((uint)questNum, 0x320, 0);
+			Send(stream, link, new TlWriter((int)TlAgentPacket.INEGRATED_REWARD_GIVE_REWARD_OK)
+				.Bytes(body).Payload());
+			TlLog.Info("quest reward 512 user=" + (session.AccountId ?? 0)
+				+ " quest=" + questNum + " type=0x320 value=0"
+				+ " body=" + BitConverter.ToString(body).Replace("-", ""));
+		}
+
+		// ==================================================================
 		// FROZEN v52 -- 静默点亮童话书门禁位（opcode 512 / 奖励类型 800）。
 		//
 		// ★ 为什么要提前到 myroom kind 5 就发：
@@ -5854,30 +5904,58 @@ namespace TalesLand
 			foreach (TlQuestState row in rows)
 			{
 				if (row.QuestNum == BookQuestNum) continue;
+				// v134：按真实状态映射 wire 值（1=受注中 3=遂行中 4=完了）。
+				// 老代码把所有未完成行都写死 1，遂行中的任务会被显示成刚接取。
+				int wire = QuestPhase.WireOf(row.Phase);
+				if (wire == 0) continue; // 未受注的行不该出现在整表里
 				w.U32(row.QuestNum).U32(Math.Max(1, row.QuestType)).U32(0)
-					.U32(row.Completed ? 4 : 1).U32(0).U32(0);
+					.U32((uint)wire).U32(0).U32(0);
 			}
 			return w.Payload();
 		}
 
 		// 逐条恢复任务状态。整表包 344/362 的 applier 依赖客户端本地任务定义表，
-		// 而私服客户端没有这张表，整表包无法生效；因此改用客户端真实链路的单任务包：
-		//   已完成 -> 374 CHANGE_NEW_QUEST_STATE_OK，wire 4（完了）
-		//   进行中 -> 371 START_NEW_QUEST_OK（接取成功包，进入「遂行中QUEST」）
-		// 361（登录早期）只回 362 维持查询响应、不推通知包；状态在 343（进主公园）
-		// 时恢复，通知弹窗也只在此时出现一次。
+		// 而私服客户端没有这张表，整表包无法生效；因此改用客户端真实链路的单任务包。
+		//
+		// ★ v134 -- 恢复用 380 而不是 374。
+		//
+		//   v80 对已完成的行推 374，但本文件另一处注释（见 QuestStateBody 上方）
+		//   明确写过「NEVER answer a state restore with 374，会让客户端弹放弃窗
+		//   并丢行」。这两条互相矛盾，而 374 的真实语义取决于 0x5C71A0 分支，
+		//   我没有拿到能排除歧义的直接字节证据，因此不走这条有争议的路。
+		//
+		//   380 (COMPLETE_NEW_QUEST_OK) 的语义没有歧义：
+		//     主分发表 0x963E38 第 380 项 = 0x95E699
+		//     0x95E699 lea eax,[ebp-0x33ca4] / push eax / call 0x920270  ; 解析
+		//     0x95E6B6 call [edx+0x1FC]                                   ; 分发
+		//   而 0x5C71A0 (onRecvCompleteNewQuestOK) 是 find-or-INSERT：
+		//     0x5C71D3 call 0x5C2650   取当前状态
+		//     0x5C71D8 cmp eax,0xa     -> 走另一支
+		//     0x5C71E5 cmp eax,0xc     -> 走另一支
+		//     0x5C723A call 0x5C62e0   树里没有就插入节点
+		//     0x5C7246 mov [eax],5     写入 internal 5 = 完了
+		//   即：对不存在的行会插入并置 5，正是「恢复完成态」需要的行为。
+		//
+		//   已完成 -> 380（置 5 = 完了）
+		//   遂行中 -> 371（受注中），有进度则再补 376 条件回填
+		//   361（登录早期）只回 362 维持查询响应、不推通知包；状态在 343（进主公园）
+		//   时恢复，通知弹窗也只在此时出现一次。
 		private static int PushQuestStates(NetworkStream stream, TlLink link, List<TlQuestState> rows)
 		{
 			int pushed = 0;
 			foreach (TlQuestState row in rows)
 			{
 				if (row.QuestNum <= 0 || row.QuestNum == BookQuestNum) continue;
-				if (row.Completed)
-					Send(stream, link, new TlWriter((int)TlAgentPacket.CHANGE_NEW_QUEST_STATE_OK)
-						.U32((uint)row.QuestNum).U32(4u).Payload());
+				if (row.Phase == QuestPhase.Completed)
+				{
+					Send(stream, link, new TlWriter((int)TlAgentPacket.COMPLETE_NEW_QUEST_OK)
+						.U32((uint)row.QuestNum).Payload());
+				}
 				else
+				{
 					Send(stream, link, new TlWriter((int)TlAgentPacket.START_NEW_QUEST_OK)
 						.U32((uint)row.QuestNum).Payload());
+				}
 				pushed++;
 			}
 			return pushed;
