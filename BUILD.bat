@@ -35,8 +35,8 @@ if not defined MSBUILD (
 :: Incomplete 4.6.1 packs (XML-only) make MSBuild fail; pick a real targeting pack.
 set "REFROOT=%ProgramFiles(x86)%\Reference Assemblies\Microsoft\Framework\.NETFramework"
 set "TFV="
-if exist "%REFROOT%\v4.6.1\mscorlib.dll" set "TFV=v4.6.1"
-if not defined TFV if exist "%REFROOT%\v4.8\mscorlib.dll" set "TFV=v4.8"
+if exist "%REFROOT%\v4.8\mscorlib.dll" set "TFV=v4.8"
+if not defined TFV if exist "%REFROOT%\v4.6.1\mscorlib.dll" set "TFV=v4.6.1"
 if not defined TFV if exist "%REFROOT%\v4.7.2\mscorlib.dll" set "TFV=v4.7.2"
 if not defined TFV if exist "%REFROOT%\v4.8.1\mscorlib.dll" set "TFV=v4.8.1"
 

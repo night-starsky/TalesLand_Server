@@ -4260,33 +4260,66 @@ namespace TalesLand
 					TlLog.Info("community add friend rejected '" + target + "'");
 					return;
 				}
-				AddFriendOf(me, target);
-				AddFriendOf(other.AccountId, myNick);
-				// ---- ADD_FRIEND_ACK (sub 3) ----------------------------------
-				// The requester's client only pops "已送出好友邀請" and only
-				// puts the row into the 等待確認 list when it receives sub 3.
-				// Verified against the reference implementation
-				// (TalesRunner-HK-2013 AddFriendSuccess.cs):
-				//   STR nick | u32 0 | i16 group | u64 0
-				// and against this client's handler at 0x9499CD:
-				//   0x9499EF 0x919560 STR -> nick
-				//   0x9499FF vtbl+0xC u32
-				//   0x949A0D vtbl+0xC u16
-				//   0x949A18 0x91A8A0(conn+0x40, &nick)   ; pending set insert
-				//   0x949A80 rec+0xCD = 0
-				//   0x949A8E rec+0xCC = 0                 ; not blocked
-				//   0x949AA0 rec+0xC8 = <u32>             ; status
-				// The previous build answered with sub 6, which the client
-				// treats as a settled roster row - no toast, no pending row.
+
+				// ===== v143 BUGFIX：拒绝重复申请 =====
+				// 两种情况都必须挡掉：
+				//   1) 已经是好友还申请人 -> 客户端会再插一行，出现重复；
+				//   2) 已经有 pending 还反复申请 -> 也会叠加。
+				if (FriendsOf(me).Contains(target))
+				{
+					Send(stream, link, Community(4, TlWriter.Bare(32).Ansi(target).U8(0).Payload(), wide));
+					TlLog.Info("community add friend rejected '" + target + "': ALREADY FRIEND");
+					return;
+				}
+				if (PendingOf(other.AccountId).Contains(myNick))
+				{
+					// 已申请过，补一条 sub3 让 A 侧仍显示待确认，但不重复建行。
+					TlWriter dupAck = TlWriter.Bare(64);
+					dupAck.Ansi(target).U32(0).U16((ushort)(group & 0xFFFF)).U64(0);
+					Send(stream, link, Community(3, dupAck.Payload(), wide));
+					TlLog.Info("community add friend duplicate '" + target
+						+ "': already pending, ack only (no new row)");
+					return;
+				}
+				// ===== v142 门禁修复：A 申请 -> B 待确认 -> B 受諾才成为好友 =====
+				//
+				// 旧行为（V137）：立刻 AddFriendOf 双向，双方直接是好友，
+				// B 没有"接受/拒绝"的机会，A 也拿不到橘色【待确认】。
+				//
+				// 新行为：
+				//   1) 只把 A 的名字写进 **B 的** pending 队列；
+				//   2) 给 A 回 sub3（客户端 0x9499CD 据此把 B 标成待确认）；
+				//   3) 不建立好友关系 —— 等 B 点【受諾】(sub8) 才建立；
+				//   4) B 在线时推一条 sub6(status=4)，让 B 窗口立刻出现可操作行。
+				AddPendingOf(other.AccountId, myNick, message);
+
+				// ---- ADD_FRIEND_ACK (sub 3) ---> 申请人 A ----------------
+				// 0x9499CD：0x9499EF 读 STR；0x9499FF u32；0x949A0D u16；
+				//           0x949A18 0x91A8A0(+0x40,&nick) pending set 插入；
+				//           0x949A2A 遍历 +0xA330(0xD0/行) 按名匹配后
+				//           改 rec+0xC8/+0xCC/+0xCD（只改已存在行，不建行）。
+				// 线格式：STR nick | u32 0 | i16 group | u64 0
 				TlWriter addAck = TlWriter.Bare(64);
 				addAck.Ansi(target).U32(0).U16((ushort)(group & 0xFFFF)).U64(0);
 				Send(stream, link, Community(3, addAck.Payload(), wide));
-				// The target still needs a settled roster row, otherwise the
-				// new friend only shows up after their next login.
-				// v110 -- 请求者本人此刻必然在线，status=1 让这一行直接是绿的。
-				PushToUser(other.AccountId, Community(6, FriendEntry(myNick, 1, FriendRowGroup()), false));
-				TlLog.Info("community add friend '" + target + "' mutual with usernum "
-					+ other.AccountId + " msg='" + message + "'");
+
+				// A 侧要先有一条 target 的记录行，sub3 才改得到它。
+				// 记录行只能由 sub6 建立；status=4 = 待确认。
+				PushToUser(me, Community(6,
+					FriendEntry(target, 4, FriendRowGroup()), false));
+
+				// B 在线：同步一条 sub3 + sub6，让 B 立刻看到待确认项。
+				if (StatusOfNick(target) == 1)
+				{
+					PushToUser(other.AccountId, Community(3, TlWriter.Bare(64)
+						.Ansi(myNick).U32(0).U16((ushort)(group & 0xFFFF)).U64(0)
+						.Payload(), false));
+					PushToUser(other.AccountId, Community(6,
+						FriendEntry(myNick, 4, FriendRowGroup()), false));
+				}
+
+				TlLog.Info("community friend request '" + myNick + "' -> '" + target
+					+ "' PENDING at usernum " + other.AccountId + " msg='" + message + "'");
 				return;
 			}
 
@@ -4356,14 +4389,15 @@ namespace TalesLand
 				{
 					if (sub == 8)
 					{
-						// Accept: both sides gain each other, and the other
-						// client gets the roster entry pushed right away.
+						// v142 -- 受諾：pending 转正为双向好友。
 						RemovePendingOf(me, target);
 						AddFriendOf(me, target);
 						if (otherNum > 0 && myNick.Length > 0)
 						{
 							AddFriendOf(otherNum, myNick);
 						}
+						SaveFriendState();
+						TlLog.Info("community accept '" + target + "' -> mutual friends");
 					}
 					else if (sub == 11)
 					{
@@ -4432,13 +4466,21 @@ namespace TalesLand
 
 			if (sub == 29)
 			{
-				// GET_REQUESTED_TO_ME_REQ -> 30 carries exactly one requester
-				// nickname and the client pops "X さんが友達申請をしました" from
-				// it. Friendship is made mutual at add time, so there is never
-				// anything pending: stay silent. Sending a name here is what
-				// kept re-opening the dialog on every login.
-				List<string> pending = PendingOf(session.AccountId ?? 0);
-				TlLog.Info("community requested-to-me " + pending.Count + " (none reported)");
+				// ===== v142：sub29 绝不带名字下发 =====
+				//
+				// 实测 0x94A911（sub29 handler）：
+				//   0x94A928  [esp+0xA2D0] = 0x1A   ; 期望一个 STR
+				//   0x94A933  call 0x919560         ; 读名字
+				//   0x94A938  mov ecx,[edi+0xA998]  ; UI 对象
+				//   0x94A948  call [edx+0xA1C]      ; vtbl+0xA1C = 0x5A2E60
+				// 而 0x5A2E60 内部的串是 0xB1B428 = "community_cancelAddFriendFailed"
+				// 也就是：收到名字 -> 显示「取消加好友失败」。
+				// 服务端若在这里下发名字，UI 就会出现一条**无意义的提示行**
+				// （名字为空时即表现为"空白邀请"）。
+				//
+				// 另外：客户端登录序列实测不含 sub29，本分支正常不会被走到。
+				// 保持静默，pending 的展示走 SendFriendLists 的 sub6 记录行。
+				TlLog.Info("community sub29 -> no reply (name would trigger cancelAddFriendFailed)");
 				return;
 			}
 
@@ -4612,23 +4654,41 @@ namespace TalesLand
 
 			if (sub == 45)
 			{
-				// The client sends 45 and 47 as *requests* with an empty body
-				// (the reference enum labels them as ACKs, so its numbering is
-				// off by one here). The previous build answered them with 46
-				// and 48 and the friend window stayed healthy, so keep that.
-				Send(stream, link, Community(46, TlWriter.Bare(16).Ansi(" ").Payload(), wide));
+				// ===== v142 BUGFIX：空白好友邀请 =====
+				//
+				// 实测分发表（tl 客户端）：
+				//   0x94964F  cmp eax,0x2F        ; sub-1 范围 0..47
+				//   0x949658  movzx edx,[eax+0x94B14C]   ; sub -> idx
+				//   0x94965F  jmp [edx*4+0x94B0CC]       ; idx -> handler
+				//   0x94B14C[45] = 0x1F  ->  sub 46 命中 idx31 = 0x94B0A1
+				//   0x94B0A1 是**函数清理/返回**（pop edi/esi, ret 4），
+				//   它不消费任何包体字节。
+				//
+				// 后果：服务端回一条 sub46（体里塞 " "），客户端走到
+				// 0x94B0A1 直接返回，**包里那 5 个字节（u32 len + " "）
+				// 留在接收缓冲区里没有消费**，下一次分帧就从错位处开始，
+				// 于是好友窗口解析出一条名字为空的申请行 —— 每次登录必现，
+				// 且与玩家数据无关（干净账号同样出现）。
+				//
+				// 同表还证明：sub 30 / 46 / 48 全部是 IGNORE。
+				// 因此 correct 做法是：这些"应答"一律**不回**。
+				TlLog.Info("community sub45 -> no reply (client ignores 46; replying desyncs stream)");
 				return;
 			}
 
 			if (sub == 47)
 			{
-				Send(stream, link, Community(48, TlWriter.Bare(8).U32(0).Payload(), wide));
+				// sub47 是登录收尾请求。客户端 0x94AF7F 先清 +0xA34C 再按名字
+				// 重填。分发表 0x94B14C[47] = 0x1E -> idx30 -> 0x94AF7F，
+				// 而 sub48 是 IGNORE：回 48 同样会污染流。静默。
+				TlLog.Info("community sub47 -> no reply (48 is IGNORE)");
 				return;
 			}
 
 			if (sub == 46)
 			{
-				Send(stream, link, Community(47, TlWriter.Bare(8).U8(0).I32(0).Payload(), wide));
+				// sub46 本身也是 IGNORE；客户端正常流程不会发它。
+				TlLog.Info("community sub46 (ignore, no reply)");
 				return;
 			}
 
@@ -4801,38 +4861,84 @@ namespace TalesLand
 			// Previously the rows went out first and the only thing that ever
 			// created a node was the separate sub 31 request.
 			SendFriendGroup(stream, link, wide);
-			// v112 -- 幂等重播。sub 6 在客户端缓存（0xA32C vector）里是
-			//   无条件 push_back（0x949EB9），客户端自己零去重；重新登录
-			//   （进程不退）或反复开窗都会让同名 rec 叠加。sub 12 处理器
-			//   （0x94A292）= 按 nick 从缓存 erase（0x91DC90 删单条）+ 树
-			//   节点移除，无任何弹窗。所以每个名字先清后建：发多条 sub12
-			//   把历史叠加一并清掉，再发一条 sub6 重建。包体顺序按
-			//   0x94A292 的读取顺序：u8 在前，STR nick 在后。
+
+			// ===== v143 BUGFIX：重复行 / 数量叠加 =====
+			//
+			// V137 一直用 sub12 做"先清后建"，但实测分发表证明：
+			//   0x94B14C[12] = 0x1F  ->  sub 12 命中 idx31 = 0x94B0A1（纯返回）
+			//   0x94B14C[11] = 0x08  ->  sub 11 命中 idx8  = 0x94A292（真正的删除）
+			//
+			// 0x94A292 的删除逻辑（逐条实证）：
+			//   0x94A294 push 1 ; vtbl+0xC -> u8            ; 一个字节参数
+			//   0x94A2B7 [esp+0xA2D0] = 0x10
+			//   0x94A2C2 0x919560 -> STR                    ; 名字
+			//   0x94A2C7 esi = [+0xA330] ; cmp esi,[+0xA334]
+			//   0x94A2E0 loop: [0xaf02C4](row,&name) 按名匹配，步长 0xD0
+			//   0x94A304 命中 -> push row
+			//   0x94A310 call 0x91DC90(+0xA32C, row)        ; 从容器 erase 单条
+			//   0x94A332 vtbl+0x9E8(u8, name)               ; 移除树节点
+			//
+			// 也就是说：**sub12 从来没被客户端处理过**，每次登录只是把
+			// sub6 行无脑 push_back 一遍（0x949EB9，零去重），于是同名行
+			// 越叠越多。正确做法是发 sub11 清，再发 sub6 建，各一次即可。
+			//
+			// 另一个叠加源：pending 里的名字如果同时也在好友表里，
+			// 会被 sub6 建两遍。下面统一去重。
 			List<string> friends = FriendsOf(me);
+			List<string> blocked = BlockedOf(me);
+			List<string> pending = PendingOf(me);
+
+			// 去重：已成立好友优先；已在好友表里的不再作为 pending 下发。
+			List<string> pendOnly = new List<string>();
+			foreach (string nick in pending)
+			{
+				if (!string.IsNullOrEmpty(nick)
+					&& !friends.Contains(nick)
+					&& !pendOnly.Contains(nick))
+				{
+					pendOnly.Add(nick);
+				}
+			}
+
+			// 1) 先用 sub11 逐个清掉三类名字（各一次，客户端会删所有同名行）
 			foreach (string nick in friends)
 			{
-				for (int i = 0; i < 10; i++)
-				{
-					Send(stream, link, Community(12,
-						TlWriter.Bare(48).U8(0).Ansi(nick).Payload(), wide));
-				}
+				Send(stream, link, Community(11,
+					TlWriter.Bare(48).U8(0).Ansi(nick).Payload(), wide));
+			}
+			foreach (string nick in blocked)
+			{
+				Send(stream, link, Community(11,
+					TlWriter.Bare(48).U8(0).Ansi(nick).Payload(), wide));
+			}
+			foreach (string nick in pendOnly)
+			{
+				Send(stream, link, Community(11,
+					TlWriter.Bare(48).U8(0).Ansi(nick).Payload(), wide));
+			}
+
+			// 2) 再各建一条 sub6 记录行
+			foreach (string nick in friends)
+			{
 				// 好友行 blocked=false + 真实在线状态；rec+0xA8 必须等于
 				// 节点 key（0x719A89）。
 				Send(stream, link, Community(6,
 					FriendEntry(nick, StatusOfNick(nick), FriendRowGroup()), wide));
 			}
-			List<string> blocked = BlockedOf(me);
 			foreach (string nick in blocked)
 			{
-				for (int i = 0; i < 10; i++)
-				{
-					Send(stream, link, Community(12,
-						TlWriter.Bare(48).U8(0).Ansi(nick).Payload(), wide));
-				}
 				Send(stream, link, Community(6, FriendEntry(nick, 0, FriendRowGroup(), true), wide));
 			}
+			foreach (string nick in pendOnly)
+			{
+				// status=4 = 待确认（0x95A412 每帧会把 3/4/5 归零，
+				// 但 pending set(+0x40) 保留，sub8 受諾依旧有效）
+				Send(stream, link, Community(6,
+					FriendEntry(nick, 4, FriendRowGroup()), wide));
+			}
+
 			TlLog.Info("community friend roster replayed " + friends.Count + " rows, "
-				+ blocked.Count + " blocked");
+				+ blocked.Count + " blocked, " + pendOnly.Count + " pending (sub11 clear + sub6 build)");
 			Send(stream, link, Community(7, null, wide));
 		}
 
@@ -7309,10 +7415,11 @@ namespace TalesLand
 
 		private static List<string> PendingOf(int userNum)
 		{
-			// Kept for the sub 29 log line only. Nothing is ever queued, so a
-			// stale "P:" line in friendstate.ini cannot resurrect the login
-			// popup.
-			return new List<string>();
+			// v142 -- 恢复真实队列（配合 sub2 写入 / sub8 sub11 sub26 移除）。
+			// 登录时 SendFriendLists 会读这里，把待确认申请以 sub6(status=4)
+			// 记录行下发；这就是 B 重新登录后仍能看到申请的唯一通道
+			// （客户端从不发 sub29，且 sub30 在分发表里是 IGNORE）。
+			return ListOf(PendingList, userNum);
 		}
 
 		private static void AddFriendOf(int userNum, string nickname)
@@ -7329,15 +7436,17 @@ namespace TalesLand
 
 		private static void AddPendingOf(int userNum, string nickname, string message)
 		{
-			// Requests are no longer queued: sub 2 makes the friendship mutual
-			// and pushes sub 3 to the other client immediately. A queue here
-			// only produced stale rows that the client re-announced on every
-			// login (and which could never be accepted, because sub 30 only
-			// carries a name, not a request id).
-			if (nickname != null && nickname.Length > 0)
+			// v142 -- 真正入队。sub2 只写 B 的 pending，不建好友关系；
+			// 等 B 点【受諾】(sub8) 才 AddFriendOf 双向。
+			if (userNum <= 0 || string.IsNullOrEmpty(nickname))
 			{
-				TlLog.Info("community pending skipped for " + userNum + " '" + nickname + "'");
+				return;
 			}
+			EnsureFriendState();
+			AddTo(PendingList, userNum, nickname);
+			SaveFriendState();
+			TlLog.Info("community pending add user=" + userNum + " nick='" + nickname + "'"
+				+ (string.IsNullOrEmpty(message) ? "" : " msg='" + message + "'"));
 		}
 
 		private static void RemovePendingOf(int userNum, string nickname)
