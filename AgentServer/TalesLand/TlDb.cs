@@ -1469,6 +1469,7 @@ namespace TalesLand
 				"`fdPosY` INT NOT NULL DEFAULT 0," +
 				"`fdLayer` INT NOT NULL DEFAULT 0," +
 				"`fdRotate` INT NOT NULL DEFAULT 0," +
+				"`fdRaw` BLOB NULL," +
 				"`fdUpdateTime` DATETIME NULL," +
 				"PRIMARY KEY (`fdFarmUnique`,`fdSeq`)," +
 				"KEY `idx_item` (`fdItemDescNum`)" +
@@ -1476,7 +1477,250 @@ namespace TalesLand
 			{
 				cmd.ExecuteNonQuery();
 			}
+			// v144 -- 已存在的旧表补 fdRaw 列（80 字节原始摆设记录）。
+			// op38 的每条记录就是客户端 push 进 [esi+0xA970] 的那 80 字节，
+			// 只有原样存回来才能让「摆设后离开再进」还原位置/朝向/尺寸。
+			try
+			{
+				using (MySqlConnection c = Open())
+				using (MySqlCommand cmd = new MySqlCommand(
+					"SELECT COUNT(*) FROM information_schema.COLUMNS " +
+					"WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='tbluserfarmitem' AND COLUMN_NAME='fdRaw'", c))
+				{
+					if (Convert.ToInt64(cmd.ExecuteScalar()) == 0)
+					{
+						using (MySqlCommand alter = new MySqlCommand(
+							"ALTER TABLE `tbluserfarmitem` ADD COLUMN `fdRaw` BLOB NULL", c))
+						{
+							alter.ExecuteNonQuery();
+						}
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("tbluserfarmitem fdRaw column add failed: " + ex.Message);
+			}
 		}
+
+		/// <summary>
+		/// v144 -- 完整摆设记录（每行 80 字节，客户端 [esi+0xA970] 向量的元素）。
+		/// 键 = fdFarmUnique，值 = 按 fdSeq 排序的 raw 块列表。
+		/// </summary>
+		public Dictionary<int, List<byte[]>> LoadFarmMapRows()
+		{
+			Dictionary<int, List<byte[]>> map = new Dictionary<int, List<byte[]>>();
+			using (MySqlConnection c = Open())
+			using (MySqlCommand cmd = new MySqlCommand(
+				"SELECT `fdFarmUnique`,`fdRaw` FROM `tbluserfarmitem` " +
+				"WHERE `fdRaw` IS NOT NULL ORDER BY `fdFarmUnique`,`fdSeq`", c))
+			using (MySqlDataReader rd = cmd.ExecuteReader())
+			{
+				while (rd.Read())
+				{
+					int farm = Convert.ToInt32(rd.GetValue(0));
+					if (rd.IsDBNull(1))
+					{
+						continue;
+					}
+					byte[] raw = (byte[])rd.GetValue(1);
+					if (raw == null || raw.Length != FarmMapRowSize)
+					{
+						continue;
+					}
+					List<byte[]> list;
+					if (!map.TryGetValue(farm, out list))
+					{
+						list = new List<byte[]>();
+						map[farm] = list;
+					}
+					list.Add(raw);
+				}
+			}
+			return map;
+		}
+
+		/// <summary>
+		/// v144 -- 整体替换一个农场的摆设记录（delete + insert，单事务）。
+		/// rows 里每个元素必须是 80 字节；不足/超长的会被丢弃，避免污染客户端向量。
+		/// </summary>
+		public void ReplaceFarmMapRows(int farmUnique, List<byte[]> rows)
+		{
+			if (farmUnique <= 0)
+			{
+				return;
+			}
+			using (MySqlConnection c = Open())
+			{
+				using (MySqlTransaction tx = c.BeginTransaction())
+				{
+					using (MySqlCommand del = new MySqlCommand(
+						"DELETE FROM `tbluserfarmitem` WHERE `fdFarmUnique`=@f", c, tx))
+					{
+						del.Parameters.AddWithValue("@f", farmUnique);
+						del.ExecuteNonQuery();
+					}
+					if (rows != null)
+					{
+						for (int i = 0; i < rows.Count; i++)
+						{
+							byte[] raw = rows[i];
+							if (raw == null || raw.Length != FarmMapRowSize)
+							{
+								continue;
+							}
+							// fdItemDescNum 取自 raw+0x08（参考 FarmMapInfo.ItemDescNum）
+							int itemDesc = BitConverter.ToInt32(raw, 8);
+							using (MySqlCommand ins = new MySqlCommand(
+								"INSERT INTO `tbluserfarmitem` (`fdFarmUnique`,`fdSeq`,`fdItemDescNum`,`fdRaw`,`fdUpdateTime`) " +
+								"VALUES (@f,@s,@i,@r,NOW())", c, tx))
+							{
+								ins.Parameters.AddWithValue("@f", farmUnique);
+								ins.Parameters.AddWithValue("@s", i);
+								ins.Parameters.AddWithValue("@i", itemDesc);
+								ins.Parameters.AddWithValue("@r", raw);
+								ins.ExecuteNonQuery();
+							}
+						}
+					}
+					tx.Commit();
+				}
+			}
+		}
+
+		// 客户端 [esi+0xA970] 向量的元素大小：0x939A00 `rep movsd ecx=0x14` = 80 字节。
+		public const int FarmMapRowSize = 80;
+
+		/// <summary>
+		/// v145 -- 摆设的占地格数。来自 tblgamefarmmodelinfo.fdCellWidth/Height
+		/// （255 行，按 fdItemDescNum 索引）。客户端从不上报坐标，服务端要自己
+		/// 排格子就必须知道每件东西占多宽多高。
+		/// 查不到时回 (1,1) —— 宁可按 1x1 摆，也不要 0x0（0x0 会让客户端
+		/// 把它当成「不占格」的锚点物件，整件东西不显示）。
+		/// </summary>
+		public void FarmItemCellSize(int itemDescNum, out int width, out int height)
+		{
+			width = 1;
+			height = 1;
+			if (itemDescNum <= 0)
+			{
+				return;
+			}
+			try
+			{
+				using (MySqlConnection c = Open())
+				using (MySqlCommand cmd = new MySqlCommand(
+					"SELECT `fdCellWidth`,`fdCellHeight` FROM `tblgamefarmmodelinfo` " +
+					"WHERE `fdItemDescNum`=@i LIMIT 1", c))
+				{
+					cmd.Parameters.AddWithValue("@i", itemDescNum);
+					using (MySqlDataReader rd = cmd.ExecuteReader())
+					{
+						if (rd.Read())
+						{
+							int w = Convert.ToInt32(rd.GetValue(0));
+							int h = Convert.ToInt32(rd.GetValue(1));
+							if (w > 0 && w <= 32)
+							{
+								width = w;
+							}
+							if (h > 0 && h <= 32)
+							{
+								height = h;
+							}
+						}
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm item cell size failed item=" + itemDescNum + ": " + ex.Message);
+			}
+		}
+
+		/// <summary>
+		/// v145 -- 农场地图尺寸（tbluserfarm.fdMapType -> tblgamefarminfo.fdWidth/Height）。
+		/// 实测 tblgamefarminfo 全部是 50x50（个别 50x52）。
+		/// 摆放算法要在这个范围内找空格。
+		/// </summary>
+		/// <summary>
+		/// v146 -- 农场地图类型（tbluserfarm.fdMapType）。
+		/// 必须保证返回 1..12 的合法值：tblgamefarminfo.fdFarmtypeNum 只有 1..12，
+		/// 0 是「无地图」，客户端拿到 0 会反复重载默认地图（进/出商店、仓库
+		/// 都跑 LOADING 的根因）。查不到或非法一律回 1（日本基本地形）。
+		/// </summary>
+		public int FarmMapTypeOf(int farmUnique)
+		{
+			if (farmUnique <= 0)
+			{
+				return 1;
+			}
+			try
+			{
+				using (MySqlConnection c = Open())
+				using (MySqlCommand cmd = new MySqlCommand(
+					"SELECT `fdMapType` FROM `tbluserfarm` WHERE `fdFarmUnique`=@f LIMIT 1", c))
+				{
+					cmd.Parameters.AddWithValue("@f", farmUnique);
+					object o = cmd.ExecuteScalar();
+					if (o != null && o != DBNull.Value)
+					{
+						int t = Convert.ToInt32(o);
+						if (t >= 1 && t <= 12)
+						{
+							return t;
+						}
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm map type failed farm=" + farmUnique + ": " + ex.Message);
+			}
+			return 1;
+		}
+
+		public void FarmMapGridSize(int farmUnique, out int width, out int height)
+		{
+			width = 50;
+			height = 50;
+			if (farmUnique <= 0)
+			{
+				return;
+			}
+			try
+			{
+				using (MySqlConnection c = Open())
+				using (MySqlCommand cmd = new MySqlCommand(
+					"SELECT g.`fdWidth`,g.`fdHeight` FROM `tbluserfarm` u " +
+					"JOIN `tblgamefarminfo` g ON g.`fdFarmtypeNum`=u.`fdMapType` " +
+					"WHERE u.`fdFarmUnique`=@f LIMIT 1", c))
+				{
+					cmd.Parameters.AddWithValue("@f", farmUnique);
+					using (MySqlDataReader rd = cmd.ExecuteReader())
+					{
+						if (rd.Read())
+						{
+							int w = Convert.ToInt32(rd.GetValue(0));
+							int h = Convert.ToInt32(rd.GetValue(1));
+							if (w > 0)
+							{
+								width = w;
+							}
+							if (h > 0)
+							{
+								height = h;
+							}
+						}
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm map grid size failed farm=" + farmUnique + ": " + ex.Message);
+			}
+		}
+
 
 		public long FarmItemRowCount()
 		{
@@ -1514,6 +1758,20 @@ namespace TalesLand
 
 		/// <summary>
 		/// Replace one farm's placed-item list atomically (delete + insert).
+		///
+		/// v145 -- 关键修复：原实现 DELETE 掉整个农场的行为后只重插
+		/// (fdFarmUnique, fdSeq, fdItemDescNum)，不带 fdRaw。而 op29（购买 /
+		/// 摆放）每次都会走到这里，于是「每买一件东西，之前所有摆设的 80 字节
+		/// 记录就被抹掉一次」—— 这是「摆设完离开农场就没了」的第二条成因。
+		///
+		/// 实测日志（01:40:06 -> 01:40:09）证实这条链：
+		///   op29 count=2 ids=1616,1649  -> ReplaceFarmItems 清空全部 fdRaw
+		///   op94 1616                    -> 摆设提交
+		///   op34 farm=2                  -> 重载地图，库里已经没有 raw 了
+		///
+		/// 现在先在事务内把 (fdItemDescNum -> fdRaw) 读出来，重插时按
+		/// itemDescNum 把 raw 原样带回去（同一 itemDescNum 有多件时按 fdSeq
+		/// 顺序队列消费，保证不重复绑定）。
 		/// </summary>
 		public void ReplaceFarmItems(int farmUnique, List<int> items)
 		{
@@ -1525,6 +1783,38 @@ namespace TalesLand
 			{
 				using (MySqlTransaction tx = c.BeginTransaction())
 				{
+					// 1) 先把现有 fdRaw 按 itemDescNum 归组，供重插时原样带回。
+					Dictionary<int, Queue<byte[]>> kept = new Dictionary<int, Queue<byte[]>>();
+					using (MySqlCommand sel = new MySqlCommand(
+						"SELECT `fdItemDescNum`,`fdRaw` FROM `tbluserfarmitem` " +
+						"WHERE `fdFarmUnique`=@f AND `fdRaw` IS NOT NULL ORDER BY `fdSeq`", c, tx))
+					{
+						sel.Parameters.AddWithValue("@f", farmUnique);
+						using (MySqlDataReader rd = sel.ExecuteReader())
+						{
+							while (rd.Read())
+							{
+								int num = Convert.ToInt32(rd.GetValue(0));
+								if (rd.IsDBNull(1))
+								{
+									continue;
+								}
+								byte[] raw = (byte[])rd.GetValue(1);
+								if (raw == null || raw.Length != FarmMapRowSize)
+								{
+									continue;
+								}
+								Queue<byte[]> q;
+								if (!kept.TryGetValue(num, out q))
+								{
+									q = new Queue<byte[]>();
+									kept[num] = q;
+								}
+								q.Enqueue(raw);
+							}
+						}
+					}
+					// 2) 清空后重插，fdRaw 有就带回，没有就 NULL。
 					using (MySqlCommand del = new MySqlCommand(
 						"DELETE FROM `tbluserfarmitem` WHERE `fdFarmUnique`=@f", c, tx))
 					{
@@ -1539,13 +1829,21 @@ namespace TalesLand
 							{
 								continue;
 							}
+							byte[] keepRaw = null;
+							Queue<byte[]> bucket;
+							if (kept.TryGetValue(items[i], out bucket) && bucket.Count > 0)
+							{
+								keepRaw = bucket.Dequeue();
+							}
 							using (MySqlCommand ins = new MySqlCommand(
-								"INSERT INTO `tbluserfarmitem` (`fdFarmUnique`,`fdSeq`,`fdItemDescNum`,`fdUpdateTime`) " +
-								"VALUES (@f,@s,@i,NOW())", c, tx))
+								"INSERT INTO `tbluserfarmitem` " +
+								"(`fdFarmUnique`,`fdSeq`,`fdItemDescNum`,`fdRaw`,`fdUpdateTime`) " +
+								"VALUES (@f,@s,@i,@r,NOW())", c, tx))
 							{
 								ins.Parameters.AddWithValue("@f", farmUnique);
 								ins.Parameters.AddWithValue("@s", i);
 								ins.Parameters.AddWithValue("@i", items[i]);
+								ins.Parameters.AddWithValue("@r", keepRaw);
 								ins.ExecuteNonQuery();
 							}
 						}

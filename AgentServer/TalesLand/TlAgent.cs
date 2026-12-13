@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -3600,6 +3600,18 @@ namespace TalesLand
 						TlLog.Info("farm items replay " + stored.Count + " row(s) for farm " + wantFarm);
 					}
 				}
+				// v144 -- 摆设（地图物件）重播。进入任何人的农场都下发该农场
+				// 已存下的 80 字节记录，这是「离开再进东西还在」和「访客能
+				// 看到农场主摆设」的共同前提。
+				// v145 -- 老数据（只有 fdItemDescNum 没有 fdRaw）先补坐标，
+				// 并且必须 op38 + op39 成对发，否则客户端只收数据不重画。
+				EnsureFarmMapRowsForFarm(wantFarm);
+				List<byte[]> placedRows = FarmMapRowsOf(wantFarm);
+				if (placedRows.Count > 0)
+				{
+					SendFarmMapSnapshot(stream, link, wantFarm, placedRows);
+					TlLog.Info("farm objects replay " + placedRows.Count + " row(s) for farm " + wantFarm);
+				}
 				TlLog.Info("farm join index " + (session.GameIndex ?? 0));
 				return;
 			}
@@ -3662,17 +3674,44 @@ namespace TalesLand
 					TlLog.Info("farm list poll " + farmOp + " farm=" + selfFarm + " (silent)");
 					return;
 				}
-				// Both tabs get the row: mode 1 renders it straight into the
-				// chat list (0x7FB7F0 -> 0x807C30), while mode 0 hands it to
+				// Both tabs get the rows: mode 1 renders them straight into the
+				// chat list (0x7FB7F0 -> 0x807C30), while mode 0 hands them to
 				// vtable+0x3B0 with arg 0, which returns immediately, but the
 				// merge loop at 0x95006E still copies row+0x24 -> entry+0x44
 				// (map image) and row+0x34 -> entry+0x9C (capacity) into the
-				// client's own my-farm entry. The row is therefore harmless on
+				// client's own my-farm entry. The rows are therefore harmless on
 				// tab 0 and useful.
-				if (selfFarm > 0 && FarmTalkingOf(selfFarm))
+				//
+				// v144 -- 聊天农场列表必须下发【全部】开启中的聊天农场，原来只回
+				// 自己那一行：别的玩家建立聊天农场后，本机轮询永远拿不到对方那行，
+				// 列表/顶栏状态不随之同步（双开实测：test2 建场后 test1 侧列表为空）。
+				// 公开判定沿用参考实现的 PublicFarmList：非密码（public）才进列表，
+				// 自己那行即使未公开也保留，保证建立者本人能看到自己的场。
+				List<int> talkingFarms = new List<int>();
+				List<int> knownFarms;
+				lock (FarmStateLock)
 				{
-					Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListRow(selfFarm, db, session, listTab)));
-					TlLog.Info("farm list poll " + farmOp + " tab=" + listTab + " farm=" + selfFarm + " -> 1 row");
+					knownFarms = new List<int>(FarmNames.Keys);
+				}
+				knownFarms.Sort();
+				foreach (int fid in knownFarms)
+				{
+					if (fid > 0 && FarmTalkingOf(fid) && (FarmPublicOf(fid) || fid == selfFarm))
+					{
+						talkingFarms.Add(fid);
+					}
+				}
+				if (talkingFarms.Count > 0)
+				{
+					TlWriter listBody = TlWriter.Bare(256 + talkingFarms.Count * 160);
+					FarmListHeader(listBody, FarmListMode(listTab), talkingFarms.Count);
+					foreach (int fid in talkingFarms)
+					{
+						FarmListRowFields(listBody, fid, db);
+					}
+					Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, listBody.Payload()));
+					TlLog.Info("farm list poll " + farmOp + " tab=" + listTab + " farm=" + selfFarm
+						+ " -> " + talkingFarms.Count + " row(s) [" + string.Join(",", talkingFarms.ConvertAll(v => v.ToString()).ToArray()) + "]");
 					return;
 				}
 				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_16, FarmListEmpty(listTab)));
@@ -3732,12 +3771,41 @@ namespace TalesLand
 				TlLog.Info("farm place -> op30 rows=" + merged.Count
 					+ " ids=" + string.Join(",", merged.ConvertAll(v => v.ToString()).ToArray())
 					+ " (added " + placeIds.Count + ")");
+				// v145 -- op29 既可能是「买了就摆上」，也可能是「买进仓库」。
+				// 无论哪种，只要这件道具还没有摆设记录，就立刻给它分配格子并
+				// 下发快照 —— 否则玩家花完钱点完摆放，地图上什么都没有。
+				// 注意顺序：必须在 SetFarmItemsOf 之后（它刚从 RemoveFarmItem
+				// 路径里补回了 fdRaw，此时再补新道具的坐标才是完整的）。
+				int farmForMap = ResolveFarmId(0, session);
+				if (farmForMap <= 0)
+				{
+					farmForMap = farmId;
+				}
+				EnsureFarmMapRowsForFarm(farmForMap);
+				List<byte[]> mapRows = FarmMapRowsOf(farmForMap);
+				if (mapRows.Count > 0)
+				{
+					// v146 -- op29 是商店买 / 仓库取放，玩家此刻**不在摆地图**，
+					// 这时主动发 op39 会让客户端重建农场地图 -> 跑 LOADING。
+					// 只补 op38 数据（让本地向量与库一致），地图刷新交给
+					// 客户端自己的 op34，或真正摆放时的 op94。
+					SendFarmMapSnapshot(stream, link, farmForMap, mapRows, false);
+					TlLog.Info("farm place snapshot farm=" + farmForMap + " rows=" + mapRows.Count
+						+ " (op38 only)");
+				}
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_REQ)
 			{
-				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_38, TlWriter.Bare(8).U32(0).Payload()));
-				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_FAILED, TlWriter.Bare(16).U32(0).U32(farmId).U32(FarmMapType).Payload()));
+				// v144 -- 原来这里只回「空 op38 + FAILED op39」，访客进农场
+				// 永远看不到农场主摆的东西。现在按 farmUnique 下发真实的
+				// 80 字节摆设记录（op38），并给出成功形态的 op39。
+				uint askedMap = reader.Remaining >= 4 ? reader.U32() : (uint)farmId;
+				int mapFarm = askedMap > 0 ? (int)askedMap : farmId;
+				EnsureFarmMapRowsForFarm(mapFarm);
+				List<byte[]> placed = FarmMapRowsOf(mapFarm);
+				SendFarmMapSnapshot(stream, link, mapFarm, placed);
+				TlLog.Info("farm map info farm=" + mapFarm + " -> op38 " + placed.Count + " object row(s)");
 				return;
 			}
 			if (farmOp == (int)TlFarmPacket.FARM_GET_MY_FARM_POINT_REQ)
@@ -3892,10 +3960,97 @@ namespace TalesLand
 			}
 			if (farmOp == 34)
 			{
-				int id = reader.Remaining >= 4 ? (int)reader.U32() : 0;
-				// Case 0x23 reads nothing and clears the map-object buffer.
-				Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_35, new byte[0]));
-				TlLog.Info("farm clear map " + id);
+				// FARM_RELOAD_FARM_MAP_INFO_REQ（客户端「进农场 / 重载地图」时发）。
+				//
+				// ★ 客户端三段式（实测 + 反汇编）：
+				//   op35 = 0x9512B0 -> 0x5BD900  把 [esi+0xA970] 摆设向量 clear
+				//   op38 = 0x9512C0               u32 count + count*80B 逐条 push_back
+				//   op39 = 0x95131E               U32 result + U32 farmUnique + U32 mapType
+				//                                 仅当 result==0 且 farmUnique==myFarm
+				//                                 时写 [+0xA8DC] 并 vtable+0x688 交给渲染
+				//
+				// ★ v145 修正两处硬伤：
+				//  (1) 以前 op39 发的是 **4 个** U32 且首字段是 farm 号（非 0）。
+				//      客户端 0x951357 `cmp [esp+0x10],edi` 比较的正是第一个读到的
+				//      dword，非 0 就直接 `jne 0x95139E` 走失败分支 —— 于是摆设
+				//      一条都不渲染。这就是「其他玩家看不到农场主摆设」的直接原因。
+				//      正确形态是 result 打头且为 0。
+				//  (2) 不再发 op35。op35 的唯一作用就是清空向量，发了反而把客户端
+				//      刚摆好的东西抹掉（`RELOAD` 语义里它只在「服务端确认要重置」
+				//      时才该出现，我们这里是「下发当前状态」，不该清）。
+				int id = reader.Remaining >= 4 ? (int)reader.U32() : farmId;
+				int mapFarm = id > 0 ? id : farmId;
+				// 老数据兜底：库里有道具但没有 fdRaw 的，现在补坐标。
+				EnsureFarmMapRowsForFarm(mapFarm);
+				List<byte[]> placed = FarmMapRowsOf(mapFarm);
+				// v146 -- op34 是客户端自己发起的「重载地图」，它已经在重建场景，
+				// 只补 op38 数据即可；再回 op39 会让它重复重建（LOADING 叠加）。
+				SendFarmMapSnapshot(stream, link, mapFarm, placed, false);
+				TlLog.Info("farm reload map farm=" + mapFarm + " -> op38 "
+					+ placed.Count + " object row(s) (no op39: client already reloading)");
+				return;
+			}
+			// op94 是「摆设提交」的请求（客户端写包器 0x938F80，内部 opcode 0x5E；
+			// 唯一调用点 0x6619F8，body 只有 [edi+0x14] = itemDescNum）。
+			//
+			// v145 -- 这是**真正的摆放动作**，以前只是记日志 + 回 op38 原样，
+			// 等于「玩家摆了个东西，服务端什么都不做」。现在：
+			//   1) 服务端分配格子（tblgamefarmmodelinfo 的 CellWidth/Height，
+			//      在 tblgamefarminfo 的 50x50 内做首次适配）
+			//   2) 生成 80 字节记录并持久化到 tbluserfarmitem.fdRaw
+			//   3) 三段式回给本人（op38 全量 + op39 result=0）
+			//   4) 向同农场房间的其他玩家广播新快照 —— 「农场主摆完别人能看到」
+			if (farmOp == 94)
+			{
+				int item = reader.Remaining >= 4 ? (int)reader.U32() : 0;
+				int placeFarm = ResolveFarmId(0, session);
+				if (placeFarm <= 0)
+				{
+					placeFarm = farmId;
+				}
+				List<byte[]> rows = FarmMapRowsOf(placeFarm);
+				if (item > 0)
+				{
+					byte[] made = FarmPlaceOne(placeFarm, rows, item);
+					if (made != null)
+					{
+						bool dup = false;
+						for (int i = 0; i < rows.Count; i++)
+						{
+							if (ReferenceEquals(rows[i], made))
+							{
+								dup = true;
+								break;
+							}
+						}
+						if (!dup)
+						{
+							rows.Add(made);
+						}
+					}
+					SetFarmMapRowsOf(placeFarm, rows);
+				}
+				SendFarmMapSnapshot(stream, link, placeFarm, rows);
+				TlLog.Info("farm place submit op94 item=" + item + " farm=" + placeFarm
+					+ " -> " + rows.Count + " object row(s)");
+				// 广播给同一农场的其他玩家
+				int selfNum = session.AccountId.HasValue ? session.AccountId.Value : 0;
+				List<int> mates = RoomUsers(900000 + GameKindFarm + placeFarm);
+				if (selfNum > 0)
+				{
+					mates.Remove(selfNum);
+				}
+				if (mates.Count > 0)
+				{
+					List<RoomNote> notes = new List<RoomNote>();
+					byte[] snap = FarmMapRowsBody(rows);
+					notes.AddRange(NotesFor(mates, FarmWrap((int)TlFarmPacket.UNK_38, snap)));
+					notes.AddRange(NotesFor(mates, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_FAILED,
+						FarmMapInfoBody(placeFarm))));
+					SendRoomNotes(notes);
+					TlLog.Info("farm place broadcast farm=" + placeFarm + " to "
+						+ mates.Count + " player(s)");
+				}
 				return;
 			}
 			if (farmOp == 45)
@@ -4050,6 +4205,17 @@ namespace TalesLand
 				Send(stream, link, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE,
 					FarmTalkingModeBody(talkFarm, talkMax, talkingFlag != 0, talkTitle)));
 				Send(stream, link, FarmInfo(talkFarm, talkTitle));
+				// v144 -- 聊天农场开关必须同步给同农场房间里的所有人。
+				// 原来只回操作者本人：双开实测「A 建聊天农场，B 侧顶栏状态
+				// 与聊天农场列表都不变」。补一条房间内广播（725 + FarmInfo），
+				// 与 CloseChatFarmOnLeave 的收尾广播同形。
+				List<int> roomMates = RoomUsers(900000 + GameKindFarm + talkFarm);
+				if (roomMates.Count > 0)
+				{
+					SendRoomNotes(NotesFor(roomMates, FarmWrap((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE,
+						FarmTalkingModeBody(talkFarm, talkMax, talkingFlag != 0, talkTitle))));
+					SendRoomNotes(NotesFor(roomMates, FarmInfo(talkFarm, talkTitle, true)));
+				}
 				TlLog.Info("farm talking mode farm=" + talkFarm + " talking=" + talkingFlag
 					+ " type=" + typeByte + " maxByte=" + maxByte + " tail=" + tailByte
 					+ " -> max=" + talkMax + " public=" + (FarmPublicOf(talkFarm) ? 1 : 0)
@@ -5487,6 +5653,14 @@ namespace TalesLand
 				// rental period all live in myFarm, and the in-farm HUD header
 				// ("名前 / 人数") reads it from there.
 				Send(stream, link, FarmInfo(farmUnique, title));
+				// v144 -- 同 333 那条：房间内所有人同步顶栏与列表状态。
+				List<int> roomMates2 = RoomUsers(900000 + GameKindFarm + farmUnique);
+				if (roomMates2.Count > 0)
+				{
+					SendRoomNotes(NotesFor(roomMates2, new TlWriter((int)TlAgentPacket.FARM_CHANGE_TALKING_MODE)
+						.Bytes(FarmTalkingModeBody(farmUnique, talkMax, talkingFlag != 0, title)).Payload()));
+					SendRoomNotes(NotesFor(roomMates2, FarmInfo(farmUnique, title, true)));
+				}
 				TlLog.Info("farm talking farm=" + farmUnique + " talking=" + talkingFlag
 					+ " type=" + typeByte + " maxByte=" + maxByte + " tail=" + tailByte
 					+ " -> max=" + talkMax + " public=" + (FarmPublicOf(farmUnique) ? 1 : 0)
@@ -6237,6 +6411,11 @@ namespace TalesLand
 		// ------------------------------------------------------------------
 		private static readonly Dictionary<int, List<int>> FarmItems = new Dictionary<int, List<int>>();
 		private static readonly object FarmItemsLock = new object();
+		// v144 -- 农场摆设（地图物件）完整 80 字节记录，客户端向量 [esi+0xA970] 的元素。
+		// 与 FarmItems 分开：FarmItems 是「买了什么」（仓库），这里是「摆在哪」（地图）。
+		private static readonly Dictionary<int, List<byte[]>> FarmMapRows = new Dictionary<int, List<byte[]>>();
+		private static bool _farmMapRowsLoaded;
+
 		private static string _farmItemsPath;
 		private static bool _farmItemsLoaded;
 
@@ -6331,6 +6510,14 @@ namespace TalesLand
 						}
 					}
 					TlLog.Info("farm items: db rows=" + rows + " (authoritative, ini ignored)");
+					// v145 -- 启动时给「有道具但没有摆设记录」的农场补坐标。
+					// 老数据（v144 之前）只有 fdItemDescNum，没有 fdRaw；
+					// 不补的话玩家重进农场依旧是空地图。
+					List<int> farmIds = new List<int>(FarmItems.Keys);
+					foreach (int fid in farmIds)
+					{
+						EnsureFarmMapRowsForFarm(fid);
+					}
 					return;
 				}
 				List<KeyValuePair<int, List<int>>> snap = new List<KeyValuePair<int, List<int>>>();
@@ -6412,6 +6599,479 @@ namespace TalesLand
 				FarmItems[farmId] = items == null ? new List<int>() : new List<int>(items);
 			}
 			SaveFarmItems();
+		}
+
+		// ==================================================================
+		// v144 -- 农场摆设（地图物件）持久化。
+		//
+		// 客户端「摆好一件东西」时会发 op94（写包器 0x938F80，内部 opcode 0x5E），
+		// 但真正的摆设数据是 op38 下发的 80 字节记录，客户端 0x9512C0：
+		//   0x9512CC vtbl+0xC u32          -> count
+		//   0x9512EA 0x907C10               -> 在栈上构造 80 字节记录（清零）
+		//   0x9512FE vtbl+0xC 0x50          -> 原样吞 80 字节
+		//   0x95130B 0x943870(&[esi+0xA970])-> push_back（0x939A00 rep movsd ecx=0x14）
+		// 而 op35（0x9512B0 -> 0x5BD900）只做一件事：把 [esi+0xA970] 清空。
+		//
+		// 这解释了用户报的两个现象：
+		//   [2] 摆设后离开农场就消失 —— 服务端 op34 回的是 op35（清空），
+		//       而且从来没有把摆设写进库，重进自然空。
+		//   [3] 其他玩家看不到农场主的摆设 —— 服务端只在 op29（自己买）时
+		//       回给本人 op30，从不向同房间广播，访客侧永远是空的。
+		// ==================================================================
+		private static void EnsureFarmMapRows()
+		{
+			if (_farmMapRowsLoaded)
+			{
+				return;
+			}
+			lock (FarmItemsLock)
+			{
+				if (_farmMapRowsLoaded)
+				{
+					return;
+				}
+				_farmMapRowsLoaded = true;
+			}
+			if (Database == null)
+			{
+				return;
+			}
+			try
+			{
+				Dictionary<int, List<byte[]>> db = Database.LoadFarmMapRows();
+				lock (FarmItemsLock)
+				{
+					FarmMapRows.Clear();
+					foreach (KeyValuePair<int, List<byte[]>> kv in db)
+					{
+						FarmMapRows[kv.Key] = kv.Value;
+					}
+				}
+				int total = 0;
+				foreach (KeyValuePair<int, List<byte[]>> kv in db)
+				{
+					total += kv.Value.Count;
+				}
+				TlLog.Info("farm map rows: db farms=" + db.Count + " rows=" + total);
+			}
+			catch (Exception ex)
+			{
+				TlLog.Warn("farm map rows load failed: " + ex.Message);
+			}
+		}
+
+		private static List<byte[]> FarmMapRowsOf(int farmId)
+		{
+			EnsureFarmMapRows();
+			lock (FarmItemsLock)
+			{
+				List<byte[]> v;
+				if (FarmMapRows.TryGetValue(farmId, out v) && v != null)
+				{
+					List<byte[]> copy = new List<byte[]>(v.Count);
+					for (int i = 0; i < v.Count; i++)
+					{
+						if (v[i] != null && v[i].Length == TlDb.FarmMapRowSize)
+						{
+							copy.Add(v[i]);
+						}
+					}
+					return copy;
+				}
+			}
+			return new List<byte[]>();
+		}
+
+		private static void SetFarmMapRowsOf(int farmId, List<byte[]> rows)
+		{
+			if (farmId <= 0)
+			{
+				return;
+			}
+			EnsureFarmMapRows();
+			List<byte[]> clean = new List<byte[]>();
+			if (rows != null)
+			{
+				for (int i = 0; i < rows.Count; i++)
+				{
+					if (rows[i] != null && rows[i].Length == TlDb.FarmMapRowSize)
+					{
+						clean.Add(rows[i]);
+					}
+				}
+			}
+			lock (FarmItemsLock)
+			{
+				FarmMapRows[farmId] = clean;
+			}
+			if (Database != null)
+			{
+				try
+				{
+					Database.ReplaceFarmMapRows(farmId, clean);
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("farm map rows save failed: " + ex.Message);
+				}
+			}
+		}
+
+		/// <summary>
+		/// op39 body（FARM_GET_FARM_MAP_INFO 段）。客户端 0x95131E 精确读三个 U32：
+		///   0x95132E vtbl+0xC 4 -> [esp+0x18] = result
+		///   0x951345 vtbl+0xC 4 -> [esp+0x40] = farmUnique
+		///   0x951354 vtbl+0xC 4 -> [esp+0x30] = mapType
+		///   0x951357 cmp [esp+0x10],edi   ; edi==0，比较的是 result
+		///   0x95135B jne 0x95139E         ; result!=0 -> 走失败分支，不渲染摆设
+		///   0x951361 cmp farmUnique,[esi+0xA8D8]  ; 与自己 myFarm 比对
+		///   0x951369 mov [esi+0xA8DC],mapType
+		///   0x951375 call 0x93ADE0         ; 刷新
+		///   0x951393 call vtable+0x688(farmUnique, mapType, &vec)
+		///
+		/// v145 -- 以前发的是 4 个 U32 且首字段为 farm 号，客户端把 farm 号当
+		/// result 判定为非 0 直接跳失败分支，摆设永远不显示。这里改成严格 3 个
+		/// U32，result 恒为 0。
+		/// </summary>
+		private static byte[] FarmMapInfoBody(int farmUnique)
+		{
+			// v146 -- mapType 必须是有效地图类型。
+			//
+			// 原来这里恒发 0。但 tblgamefarminfo.fdFarmtypeNum 的范围是 1..12，
+			// 而 tbluserfarm.fdMapType 里两个农场都存的是 0（无效值）。
+			// 客户端 0x951369 把 mapType 写进 [esi+0xA8DC] 之后立刻
+			// call vtable+0x688 重建农场地图 —— 传 0 等于「没有合法地图」，
+			// 客户端每次都要重新装载默认地图，表现就是：
+			//   进/出农场商店、农场仓库都要跑一次 LOADING。
+			// 现在按 farmUnique 查真实 mapType，查不到/非法一律回落到 1
+			// （tblgamefarminfo 第 1 行 = 日本基本地形 50x50）。
+			int mapType = 1;
+			if (Database != null)
+			{
+				try
+				{
+					int t = Database.FarmMapTypeOf(farmUnique);
+					if (t >= 1)
+					{
+						mapType = t;
+					}
+				}
+				catch (Exception ex)
+				{
+					TlLog.Warn("farm map type lookup failed farm=" + farmUnique + ": " + ex.Message);
+				}
+			}
+			TlWriter w = TlWriter.Bare(16);
+			w.U32(0);                       // result = 0（成功）
+			w.U32((uint)farmUnique);        // farmUnique
+			w.U32((uint)mapType);           // mapType，必须是 1..12 的合法值
+			return w.Payload();
+		}
+
+		/// <summary>
+		/// v145 -- 下发一个农场的完整摆设快照：op38（数据）+ op39（渲染指令）。
+		/// 这两条必须成对，只发 op38 客户端只是往向量里 push，不会重画地图。
+		///
+		/// v146 -- 新增 withInfo 开关。
+		///   op39 会让客户端 0x951369 写 [esi+0xA8DC] 并 call vtable+0x688
+		///   重建农场地图。而 op34 本身**就是**客户端在重载地图时发的请求，
+		///   它自己已经在重建了；这时再回 op39 等于让它再重建一次 ——
+		///   叠加起来就是「进/出农场商店、农场仓库都要跑 LOADING」。
+		///   所以：
+		///     · op34（客户端主动重载）→ 只回 op38 数据，不回 op39
+		///     · 进农场 / 真实摆放 / 访客同步 → op38 + op39（需要主动刷新）
+		/// </summary>
+		private static void SendFarmMapSnapshot(NetworkStream stream, TlLink link,
+			int farmId, List<byte[]> rows, bool withInfo)
+		{
+			Send(stream, link, FarmWrap((int)TlFarmPacket.UNK_38, FarmMapRowsBody(rows)));
+			if (withInfo)
+			{
+				Send(stream, link, FarmWrap((int)TlFarmPacket.FARM_GET_FARM_MAP_INFO_FAILED,
+					FarmMapInfoBody(farmId)));
+			}
+		}
+
+		private static void SendFarmMapSnapshot(NetworkStream stream, TlLink link,
+			int farmId, List<byte[]> rows)
+		{
+			SendFarmMapSnapshot(stream, link, farmId, rows, true);
+		}
+
+		// op38 body：u32 count + count * 80 字节原样记录。
+		private static byte[] FarmMapRowsBody(List<byte[]> rows)
+		{
+			int n = rows == null ? 0 : rows.Count;
+			TlWriter w = TlWriter.Bare(4 + n * TlDb.FarmMapRowSize);
+			w.U32((uint)n);
+			for (int i = 0; i < n; i++)
+			{
+				w.Bytes(rows[i]);
+			}
+			return w.Payload();
+		}
+
+		// ==================================================================
+		// v145 -- 服务端权威的 80 字节摆设记录生成。
+		//
+		// 决定性取证（本轮）：
+		//   ① 所有历史日志里，农场请求（FARMREQ 333）的 body 长度最大只有
+		//      17 字节，从未出现过 80 / 32 字节的记录 —— 客户端从不上报坐标。
+		//   ② 客户端把 80 字节记录 push 进 [esi+0xA970] 的全部 4 个调用点
+		//      （0x95130B / 0x951418 / 0x952968 / 0x957CA2）都在**收包**处理器里，
+		//      没有一个是「本地摆放 -> 本地构造」。0x952968 那条走的是
+		//      [esi+0xA960] 另一个向量，同样是 vtbl+0xC 读 0x50 字节网络数据。
+		//   ③ op94 的写包器 0x938F80 唯一调用点 0x6619F8，body 只有
+		//      [edi+0x14] = 一个 itemDescNum。
+		// 结论：客户端摆放后等的是服务端下发的坐标，服务端不发就等于没摆。
+		// 因此服务端必须自己排格子。
+		//
+		// 80 字节布局（由构造器 0x907C10 的逐字段清零模式反推，与参考实现
+		// AgentServer.Structuring.Farm/FarmMapInfo.cs 字段顺序完全吻合）：
+		//   +0x00 i64 FarmItemID
+		//   +0x08 i32 ItemDescNum
+		//   +0x0C i32           （构造器按 dword 清零）
+		//   +0x10 u8  CellPosX      ┐
+		//   +0x11 u8  CellPosY      │ 构造器 0x907C1C..0x907C34 连续清零
+		//   +0x12 u8  CellPosZ      │ 0x10..0x18 共 9 个字节 —— 正好是
+		//   +0x13 u8  CellWidth     │ Cell 的 5 个 + Block 的 4 个
+		//   +0x14 u8  CellHeight    │
+		//   +0x15 u8  BlockPosX     │
+		//   +0x16 u8  BlockPosY     │
+		//   +0x17 u8  BlockWidth    │
+		//   +0x18 u8  BlockHeight   ┘
+		//   +0x1C u8  RotateType （按 dword 清）
+		//   +0x20 f32 Angle      （按 dword 清）
+		//   +0x24 i32 Exp
+		//   +0x28 i32 View
+		//   +0x2C i32 ModifyType
+		//   +0x30..+0x50 其余清零
+		// ==================================================================
+		private static byte[] BuildFarmMapRow(long farmItemId, int itemDescNum,
+			int cellX, int cellY, int cellW, int cellH, int rotate)
+		{
+			byte[] raw = new byte[TlDb.FarmMapRowSize];
+			BitConverter.GetBytes(farmItemId).CopyTo(raw, 0x00);
+			BitConverter.GetBytes(itemDescNum).CopyTo(raw, 0x08);
+			raw[0x10] = (byte)Math.Max(0, Math.Min(255, cellX));
+			raw[0x11] = (byte)Math.Max(0, Math.Min(255, cellY));
+			raw[0x12] = 0;
+			raw[0x13] = (byte)Math.Max(1, Math.Min(255, cellW));
+			raw[0x14] = (byte)Math.Max(1, Math.Min(255, cellH));
+			raw[0x15] = (byte)Math.Max(0, Math.Min(255, cellX));
+			raw[0x16] = (byte)Math.Max(0, Math.Min(255, cellY));
+			raw[0x17] = (byte)Math.Max(1, Math.Min(255, cellW));
+			raw[0x18] = (byte)Math.Max(1, Math.Min(255, cellH));
+			raw[0x1C] = (byte)(rotate & 0x03);
+			BitConverter.GetBytes(0f).CopyTo(raw, 0x20);
+			return raw;
+		}
+
+		/// <summary>
+		/// 从一行 80 字节记录里取出它占的格子区域，用来给下一件东西让位。
+		/// </summary>
+		private static void FarmMapRowCells(byte[] raw, out int x, out int y, out int w, out int h)
+		{
+			x = 0;
+			y = 0;
+			w = 1;
+			h = 1;
+			if (raw == null || raw.Length < 0x19)
+			{
+				return;
+			}
+			x = raw[0x10];
+			y = raw[0x11];
+			w = raw[0x13];
+			h = raw[0x14];
+			if (w <= 0)
+			{
+				w = 1;
+			}
+			if (h <= 0)
+			{
+				h = 1;
+			}
+		}
+
+		/// <summary>
+		/// 在已占用格子里找一块能放下 w×h 的空地（首次适配，从上到下、从左到右）。
+		/// 找不到就回 (-1,-1)，调用方退化到「顺次铺开」避免记录丢弃。
+		/// </summary>
+		private static bool FarmFindFreeCells(List<byte[]> rows, int gridW, int gridH,
+			int w, int h, out int foundX, out int foundY)
+		{
+			foundX = -1;
+			foundY = -1;
+			if (gridW <= 0)
+			{
+				gridW = 50;
+			}
+			if (gridH <= 0)
+			{
+				gridH = 50;
+			}
+			// 布尔占用表（50x50 很小，直接开）
+			bool[,] used = new bool[gridW, gridH];
+			if (rows != null)
+			{
+				for (int i = 0; i < rows.Count; i++)
+				{
+					int ox, oy, ow, oh;
+					FarmMapRowCells(rows[i], out ox, out oy, out ow, out oh);
+					for (int dx = 0; dx < ow; dx++)
+					{
+						for (int dy = 0; dy < oh; dy++)
+						{
+							int px = ox + dx;
+							int py = oy + dy;
+							if (px >= 0 && px < gridW && py >= 0 && py < gridH)
+							{
+								used[px, py] = true;
+							}
+						}
+					}
+				}
+			}
+			int maxX = gridW - w;
+			int maxY = gridH - h;
+			for (int y = 0; y <= maxY; y++)
+			{
+				for (int x = 0; x <= maxX; x++)
+				{
+					bool ok = true;
+					for (int dx = 0; dx < w && ok; dx++)
+					{
+						for (int dy = 0; dy < h; dy++)
+						{
+							if (used[x + dx, y + dy])
+							{
+								ok = false;
+								break;
+							}
+						}
+					}
+					if (ok)
+					{
+						foundX = x;
+						foundY = y;
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// v145 -- 把一件道具「摆到农场上」，返回新生成的 80 字节记录。
+		/// 已有记录里的同一 itemDescNum 视为「已经摆过」，直接回它原有的记录，
+		/// 避免玩家重复点摆放把同一件东西摆出很多份。
+		/// </summary>
+		private static byte[] FarmPlaceOne(int farmId, List<byte[]> rows, int itemDescNum)
+		{
+			int before = rows.Count;
+			for (int i = 0; i < before; i++)
+			{
+				byte[] e = rows[i];
+				if (e != null && e.Length == TlDb.FarmMapRowSize
+					&& BitConverter.ToInt32(e, 0x08) == itemDescNum)
+				{
+					TlLog.Info("farm place item=" + itemDescNum + " already at cell("
+						+ e[0x10] + "," + e[0x11] + ") rows=" + before);
+					return e;
+				}
+			}
+			int cellW = 1;
+			int cellH = 1;
+			if (Database != null)
+			{
+				Database.FarmItemCellSize(itemDescNum, out cellW, out cellH);
+			}
+			int gridW = 50;
+			int gridH = 50;
+			if (Database != null)
+			{
+				Database.FarmMapGridSize(farmId, out gridW, out gridH);
+			}
+			int px;
+			int py;
+			if (!FarmFindFreeCells(rows, gridW, gridH, cellW, cellH, out px, out py))
+			{
+				// 挤满了：退化成按序从左上铺开，保证这件东西不会凭空消失。
+				px = (before * cellW) % Math.Max(1, gridW);
+				py = ((before * cellW) / Math.Max(1, gridW)) % Math.Max(1, gridH);
+			}
+			// FarmItemID 在客户端是 std::map 的 key，必须唯一。
+			long nextId = 1;
+			for (int i = 0; i < before; i++)
+			{
+				byte[] e = rows[i];
+				if (e == null || e.Length != TlDb.FarmMapRowSize)
+				{
+					continue;
+				}
+				long id = BitConverter.ToInt64(e, 0x00);
+				if (id >= nextId)
+				{
+					nextId = id + 1;
+				}
+			}
+			byte[] made = BuildFarmMapRow(nextId, itemDescNum, px, py, cellW, cellH, 0);
+			TlLog.Info("farm place item=" + itemDescNum + " -> cell(" + px + "," + py
+				+ ") size=" + cellW + "x" + cellH + " id=" + nextId
+				+ " rows=" + (before + 1) + "/" + gridW + "x" + gridH);
+			return made;
+		}
+
+		/// <summary>
+		/// v145 -- 把农场里所有「有道具但还没有摆设记录」的东西补上坐标。
+		/// 这是「摆设完离开农场就没了」对**老数据**的兜底：库里只有
+		/// fdItemDescNum 没有 fdRaw 的那些行，进农场时按顺序铺到空地上。
+		/// </summary>
+		private static void EnsureFarmMapRowsForFarm(int farmId)
+		{
+			if (farmId <= 0 || Database == null)
+			{
+				return;
+			}
+			List<int> owned = FarmItemsOf(farmId);
+			if (owned.Count == 0)
+			{
+				return;
+			}
+			List<byte[]> rows = FarmMapRowsOf(farmId);
+			int added = 0;
+			for (int i = 0; i < owned.Count; i++)
+			{
+				int item = owned[i];
+				if (item <= 0)
+				{
+					continue;
+				}
+				bool have = false;
+				for (int k = 0; k < rows.Count; k++)
+				{
+					byte[] e = rows[k];
+					if (e != null && e.Length == TlDb.FarmMapRowSize
+						&& BitConverter.ToInt32(e, 0x08) == item)
+					{
+						have = true;
+						break;
+					}
+				}
+				if (have)
+				{
+					continue;
+				}
+				rows.Add(FarmPlaceOne(farmId, rows, item));
+				added++;
+			}
+			if (added > 0)
+			{
+				SetFarmMapRowsOf(farmId, rows);
+				TlLog.Info("farm map rows backfill farm=" + farmId + " added=" + added
+					+ " total=" + rows.Count);
+			}
 		}
 
 		private static List<int> FarmItemsOf(int farmId)
@@ -7758,14 +8418,18 @@ namespace TalesLand
 		// v38 and earlier put the name in wire slot #3 and left the block at
 		// type 0 with an empty string, i.e. an invalid talk type and a blank
 		// name control. That is the whole "建了聊天农场但列表是空白、名字空、0/0".
-		private static byte[] FarmListRow(int farmUnique, TlDb db, Session session, int tab)
+		// v144 -- 一行聊天农场记录的字段段（不含表头）。表头由调用方写，
+		// 这样 op16 轮询可以一次下发多行。name/owner 按 farmUnique 查
+		// （本服 farmUnique == fdUserNum），不能再用轮询者自己的账号 ——
+		// 那正是「别人的聊天农场行显示成我的名字/进不去」的另一半原因。
+		private static void FarmListRowFields(TlWriter w, int farmUnique, TlDb db)
 		{
-			string farmName = FarmNameOf(farmUnique, NicknameOf(db, session.AccountId ?? 0));
+			string farmName = FarmNameOf(farmUnique, NicknameOf(db, farmUnique));
 			if (string.IsNullOrEmpty(farmName))
 			{
 				farmName = farmUnique > 0 ? ("Farm" + farmUnique) : "Farm";
 			}
-			string owner = NicknameOf(db, session.AccountId ?? 0);
+			string owner = NicknameOf(db, farmUnique);
 			int max = FarmMaxOf(farmUnique);
 			int occupants = RoomUsers(900000 + GameKindFarm + farmUnique).Count;
 			// ★ FROZEN -- farmtalktype / farmmaptype 两键已固化（2026-12-05 02:00）
@@ -7776,9 +8440,6 @@ namespace TalesLand
 			//   friendopt.ini 里写 farmtalktype / farmmaptype 已无效。
 			const int talkType = 1;
 			const int mapType = 0;
-			int mode = FarmListMode(tab);
-			TlWriter w = TlWriter.Bare(256);
-			FarmListHeader(w, mode, 1);                 // mode + A + B + count (+C for mode 0)
 			w.U32((uint)farmUnique);                    // +0x20
 			w.U32((uint)Math.Max(0, mapType));          // +0x24 farmMapImage_small%d
 			w.Ansi(farmName);                           // +0x00  (parsed, not rendered)
@@ -7809,17 +8470,16 @@ namespace TalesLand
 			w.Ansi(farmName);                           //   -> row+0x48, the rendered name
 			w.U32(0);                                   // nested count
 			w.U8(0);                                    // +0x3C
-			byte[] row = w.Payload();
-			if (FarmDiag())
-			{
-				string hex = HexOf(row, 0, row.Length);
-				if (hex != _lastListRowHex)
-				{
-					_lastListRowHex = hex;
-					TlLog.Info("farm list row len=" + row.Length + " hex=" + hex);
-				}
-			}
-			return row;
+		}
+
+		// v144 -- 单行兼容包装（表头 count=1 + 一行）。op16 轮询走多行路径，
+		// 这里保留是因为文件头注释与既有取证都以 FarmListRow 为锚点。
+		private static byte[] FarmListRow(int farmUnique, TlDb db, Session session, int tab)
+		{
+			TlWriter w = TlWriter.Bare(256);
+			FarmListHeader(w, FarmListMode(tab), 1);
+			FarmListRowFields(w, farmUnique, db);
+			return w.Payload();
 		}
 
 		// Empty form of the same reply: same mode, zero rows. Only the header
