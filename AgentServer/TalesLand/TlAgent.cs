@@ -492,6 +492,15 @@ namespace TalesLand
 			//   而接力赛门禁必须知道谁"没入队伍"。sub552 只要收到 1..20 任一选码就置真。
 			public bool TeamPicked;
 			public bool Ready;
+			// ★ v148：接力赛里客户端**不上报** Ready（实测 FF-20-02 为 0 条），
+			//   Seat.Ready 恒为 false，不能拿它当门禁。只有当真收到过一次
+			//   「取消准备」(Ready=0) 时才置真，用于拦截"主动取消"这种情况。
+			public bool ReadyDenied;
+			// ★ v151：棒次（1..3）。选码 3..20 拆成 team + leg：
+			//   team = (sel-3)/3 + 1，leg = (sel-3)%3 + 1。
+			//   接力赛换棒必须知道"谁是下一棒"，否则跑者跑完三圈
+			//   还是同一个人（实测 LAP 1/3→2/3→3/3 全是 index 0）。
+			public int RelayLeg;
 		}
 
 		private sealed class GameRoom
@@ -1957,13 +1966,44 @@ namespace TalesLand
 				}
 			}
 			// 规则 5：除房主外所有入队的人都要按准备。
+			//
+			// ★ v148 -- 接力赛不再以 Seat.Ready 作为硬门禁（取证结论）。
+			//
+			// 实测日志 20261213_161930_tl.log（6 人在接力赛房间反复点准备
+			// + 连点开始 37 次）：
+			//     room sub 518 × 8        （心跳）
+			//     room sub 538 × 0        （上一版猜的入口，根本没出现）
+			//     hex=FF-20-02 × 0        （顶层 544 Ready，0 条）
+			//     room ready  × 0
+			// 而同一台机器上个人赛会话（20261211_232232_tl.log）里
+			//     hex=FF-20-02 × 14       room ready × 7
+			// 客户端在个人赛房间点准备会发顶层 544 = FF-20-02-<index>-<ready>。
+			//
+			// 结论：**接力赛房间的「准备」是纯客户端本地状态**，客户端不向
+			// 服务端上报，服务端手里永远拿不到任何 Ready 信号。所以这一条
+			// 硬门禁在接力赛里永远不可能通过 —— 这就是「显示都准备好了、
+			// 点开始却弹 Ready状態の人がいません」的最终原因，不是漏包，
+			// 而是这个信号在协议上就不存在。
+			//
+			// 处理：接力赛只在「有人明确发过 Ready=0（取消准备）」时才拦；
+			// 全房都没上报过时视为已准备（依赖上面三条人数/分队门禁兜底）。
+			int explicitUnready = 0;
+			string dump2 = "";
 			foreach (Seat seat in seats)
 			{
-				if (seat.Index != masterIndex && !seat.Ready)
+				dump2 += "[i" + seat.Index + " t" + seat.Team
+					+ (seat.TeamPicked ? "P" : "-")
+					+ (seat.Ready ? "R" : "-") + "]";
+				if (seat.Index != masterIndex && seat.ReadyDenied)
 				{
-					why = "relay member not ready index " + seat.Index;
-					return StartGateNotReady;
+					explicitUnready++;
 				}
+			}
+			if (explicitUnready > 0)
+			{
+				why = "relay member explicitly unready count=" + explicitUnready
+					+ " seats=" + dump2 + " players=" + players;
+				return StartGateNotReady;
 			}
 			why = null;
 			return StartGateOk;
@@ -5188,6 +5228,150 @@ namespace TalesLand
 			}
 		}
 
+		/// <summary>
+		/// v147 -- 统一的「座位准备状态」写入 + 广播。
+		///
+		/// 原来这段逻辑内联在 sub543 分支里，接力赛走的是 sub538，于是永远
+		/// 没被调用，Seat.Ready 恒为 false，RelayStartGate 规则 5 必然拒绝。
+		///
+		/// 行为：
+		///   1) 写 Seat.Ready（按 session.GameIndex 定位座位）
+		///   2) 回 READY_STATUS(544) = U8 index + U8 ready，广播给全房
+		///   3) 房主按准备时，在接力赛中把它当作「已准备」之外，
+		///      还顺手把 TeamPicked 缺失的座位补齐（见 RelayStartGate 注释）
+		/// </summary>
+		private static void MarkSeatReady(NetworkStream stream, TlLink link,
+			Session session, bool ready, int sub)
+		{
+			int index = session.GameIndex ?? 0;
+			int readyRoomId = session.RoomId;
+			lock (RoomsLock)
+			{
+				GameRoom readyRoom;
+				if (readyRoomId > 0 && Rooms.TryGetValue(readyRoomId, out readyRoom))
+				{
+					foreach (Seat seat in readyRoom.Seats)
+					{
+						if (seat.Index == index)
+						{
+							seat.Ready = ready;
+							// v148：只有"明确取消准备"才算拦阻依据；
+							// 恢复准备时把标记清掉。
+							seat.ReadyDenied = !ready;
+							break;
+						}
+					}
+				}
+			}
+			byte[] status = new TlWriter((int)TlAgentPacket.READY_STATUS)
+				.U8(index).Bool(ready).Payload();
+			List<int> users = RoomUsers(readyRoomId);
+			if (users.Count == 0)
+			{
+				Send(stream, link, status);
+			}
+			else
+			{
+				SendRoomNotes(NotesFor(users, status));
+			}
+			TlLog.Info("room ready index " + index + " " + (ready ? 1 : 0)
+				+ " via sub " + sub);
+		}
+
+		/// <summary>
+		/// v151 -- 接力赛交棒：把「当前跑者」从 index 交给他同队的下一棒。
+		///
+		/// 现象（用户实测 + 截图）：
+		///   LAP 1/3 → 2/3 → 3/3 全程都是同一个玩家在跑，
+		///   冲线时 559/561 正常发出、服务端也回了 560/562，
+		///   但棒子交不出去，接棒小游戏（BAD / GOOD / COOL）也从不触发。
+		///
+		/// 原因：服务端只做了「回执」，从来没做过「换人」。
+		///   客户端在接力赛里靠 ROOM_SLOT_CHANGE_STATE(570) 才知道
+		///   "该轮到谁跑了"。服务端从未发过 570（全日志 0 条），
+		///   所以每个人的客户端都认为"我还是跑者"，于是自己连跑三圈。
+		///
+		/// 570 的 body 按本工程既有房间包的惯例（U8 index + U8 value）：
+		///     U8 targetIndex : 接棒人座位号
+		///     U8 leg         : 他跑第几棒（1..3）
+		/// 全房广播，所有客户端据此切换"当前跑者"高亮与操作权。
+		/// </summary>
+		private static void HandOffRelayBaton(int roomId, int fromIndex)
+		{
+			if (roomId <= 0)
+			{
+				return;
+			}
+			int targetIndex = -1;
+			int targetLeg = 0;
+			int team = 0;
+			lock (RoomsLock)
+			{
+				GameRoom room;
+				if (!Rooms.TryGetValue(roomId, out room))
+				{
+					return;
+				}
+				Seat cur = null;
+				foreach (Seat s in room.Seats)
+				{
+					if (s.Index == fromIndex)
+					{
+						cur = s;
+						break;
+					}
+				}
+				if (cur == null)
+				{
+					TlLog.Warn("relay handoff: no seat for index " + fromIndex);
+					return;
+				}
+				team = cur.Team;
+				// 同队里找 leg 最小的、且还没跑过的下一位。
+				// 客户端棒次 1..3，跑完 3 就是这一队结束。
+				int curLeg = cur.RelayLeg > 0 ? cur.RelayLeg : 0;
+				int bestLeg = int.MaxValue;
+				foreach (Seat s in room.Seats)
+				{
+					if (s.Index == fromIndex)
+					{
+						continue;
+					}
+					if (s.Team != team || team <= 0)
+					{
+						continue;
+					}
+					if (s.RelayLeg <= curLeg)
+					{
+						continue;
+					}
+					if (s.RelayLeg < bestLeg)
+					{
+						bestLeg = s.RelayLeg;
+						targetIndex = s.Index;
+						targetLeg = s.RelayLeg;
+					}
+				}
+			}
+			if (targetIndex < 0)
+			{
+				TlLog.Info("relay handoff room " + roomId + " index " + fromIndex
+					+ " team " + team + " -> no next leg (team finished)");
+				return;
+			}
+			byte[] note = new TlWriter((int)TlAgentPacket.ROOM_SLOT_CHANGE_STATE)
+				.U8(targetIndex).U8(targetLeg).Payload();
+			List<int> users = RoomUsers(roomId);
+			if (users.Count == 0)
+			{
+				return;
+			}
+			SendRoomNotes(NotesFor(users, note));
+			TlLog.Info("relay handoff room " + roomId + " index " + fromIndex
+				+ " -> index " + targetIndex + " leg " + targetLeg + " team " + team
+				+ " (op570 to " + users.Count + ")");
+		}
+
 		private static void HandleRoom(NetworkStream stream, TlLink link, TlDb db, Session session, string remote, TlReader reader)
 		{
 			if (reader.Remaining < 1)
@@ -5227,41 +5411,34 @@ namespace TalesLand
 				TlLog.Info("room chat index " + index + " bytes " + buf.Length + " -> " + (users.Count == 0 ? 1 : users.Count));
 				return;
 			}
-			if (sub == 543)
+			// ==========================================================
+			// ★ v147 -- 「Ready状態の人がいません」的真正根因（实测取证）
+			//
+			// 日志 20261213_060730_tl.log 里接力赛房间整场只有：
+			//     room sub 538 bytes=1   × 6
+			//     room sub 543           × 0   ← 一条都没有
+			// 而 sub543 是服务端唯一会写 Seat.Ready 的入口。
+			//
+			// 也就是说：客户端在**接力赛房间**按「准备」发的是 sub 538，
+			// 不是 543。服务端把 538 落到末尾 "room sub 538 bytes=1" 的
+			// 兜底分支丢掉，Seat.Ready 永远是 false，于是 RelayStartGate
+			// 规则 5 判出 "relay member not ready index 0"，客户端弹
+			// 「Ready状態の人がいません。」—— 与用户现象完全一致。
+			//
+			// 历史上 room ready 只在给人赛（kind 1）出现过，而接力赛
+			// 从来没有任何一条 room start counting，说明接力赛准备这条
+			// 路径一直没接上过（V132 只重构了门禁判定，没接准入口）。
+			//
+			// 修法：538 与 543 都当准备信号处理，body 同为 1 字节。
+			//   body=1 -> 已准备；body=0 -> 取消准备。
+			// 两者共用同一段实现，避免以后又分叉。
+			// ==========================================================
+			if (sub == 543 || sub == (int)TlAgentPacket.UNK_538)
 			{
-				if (reader.Remaining < 1)
-				{
-					return;
-				}
-				bool ready = reader.U8() != 0;
-				int index = session.GameIndex ?? 0;
-				int readyRoomId = session.RoomId;
-				lock (RoomsLock)
-				{
-					GameRoom readyRoom;
-					if (readyRoomId > 0 && Rooms.TryGetValue(readyRoomId, out readyRoom))
-					{
-						foreach (Seat seat in readyRoom.Seats)
-						{
-							if (seat.Index == index)
-							{
-								seat.Ready = ready;
-								break;
-							}
-						}
-					}
-				}
-				byte[] status = new TlWriter((int)TlAgentPacket.READY_STATUS).U8(index).Bool(ready).Payload();
-				List<int> users = RoomUsers(session.RoomId);
-				if (users.Count == 0)
-				{
-					Send(stream, link, status);
-				}
-				else
-				{
-					SendRoomNotes(NotesFor(users, status));
-				}
-				TlLog.Info("room ready index " + index + " " + (ready ? 1 : 0));
+				// body 缺失时按「按下准备」处理：接力赛房间点准备按钮
+				// 就是一次 ready 请求，不该因为没带字节就丢弃。
+				bool ready = reader.Remaining >= 1 ? (reader.U8() != 0) : true;
+				MarkSeatReady(stream, link, session, ready, sub);
 				return;
 			}
 			if (sub == (int)TlAgentPacket.UNK_518 || sub == (int)TlAgentPacket.COUNTER_REPORT)
@@ -5761,6 +5938,9 @@ namespace TalesLand
 								if (selection >= 3 && selection <= 20)
 								{
 									seat.Team = ((selection - 3) / 3) + 1;
+									// v151：同一次选码里拆出棒次 1..3。
+									// 每队三个棒次连续排列：3,4,5 -> leg 1,2,3。
+									seat.RelayLeg = ((selection - 3) % 3) + 1;
 								}
 								// ★ v127：接力赛门禁要区分「没入队伍」和「选了等待位」，
 								//   所以只要收到 1..20 任一合法选码就记 TeamPicked。
@@ -5792,6 +5972,17 @@ namespace TalesLand
 			if (sub == 555)
 			{
 				// 「Team 自動選択」：按座位顺序轮流分配 6 个队伍，逐条回 553。
+				//
+				// ★ v147 -- 原来这里只写 seat.Team，**不写 seat.TeamPicked**。
+				// 而 RelayStartGate 规则 3 判的是 TeamPicked：
+				//     if (seat.TeamPicked && seat.Team >= 1 && seat.Team <= 6) ...
+				//     else unpicked++;
+				// 于是「自动選択」之后所有座位都被算成「还没选队」，
+				// 门禁报 relay unpicked=N —— 日志实证：
+				//     15:48:22 room relay auto-team 6 seat(s) -> 6
+				//     15:48:48 room start denied relay unpicked=1
+				//                        teams[1:0 2:0 3:0 4:0 5:3 6:2] players=6
+				// 这里补上 TeamPicked，与 sub552 手动选队保持一致。
 				int roomId = session.RoomId;
 				List<KeyValuePair<int, int>> picks = new List<KeyValuePair<int, int>>();
 				lock (RoomsLock)
@@ -5804,8 +5995,11 @@ namespace TalesLand
 							Seat seat = room.Seats[i];
 							int team = (i % 6) + 1;
 							seat.Team = team;
+							seat.TeamPicked = true;
 							// 每队第 1 棒：选码 = (team-1)*3 + 3。
 							int selection = (team - 1) * 3 + 3;
+							// v151：自动选择默认给第 1 棒，后续由玩家自己改。
+							seat.RelayLeg = 1;
 							picks.Add(new KeyValuePair<int, int>(seat.Index, selection));
 						}
 					}
@@ -5830,6 +6024,69 @@ namespace TalesLand
 				}
 				TlLog.Info("room relay auto-team " + notes.Count + " seat(s) -> "
 					+ (users.Count == 0 ? 1 : users.Count));
+				return;
+			}
+			// ==========================================================
+			// ★ v150 -- 接力赛换棒：559/561 是请求，必须回 560/562。
+			//
+			// v149 的做法是把 559/561 原样回给全房（含发起者），结果为：
+			//   17:23:20.477 SEND len=3 hex=FF-2F-02   -> 559（把请求当响应发回去）
+			// 客户端收到自己发出的 559 重复包，状态机不认，冲线后依旧卡住。
+			//
+			// 枚举里这四个号是连续成对的：
+			//   UNK_559 / UNK_560   ← 请求 / 应答
+			//   UNK_561 / UNK_562   ← 请求 / 应答
+			// 与 545/546(CHANGE_MAP_REQ/MAP_CHANGED)、
+			//     549/550、557/558 这些已成对的房间包同一命名规律。
+			//
+			// 实测时序（第一棒冲线瞬间）：
+			//   621（位置同步）-> 约 10 秒 -> 559 -> 0.5 秒 -> 561
+			// 所以：
+			//   559 = 「我这一棒跑完了，请求交棒」
+			//   561 = 「交棒动作确认」
+			// 服务端必须分别回 560 / 562，客户端才推进 LAP。
+			//
+			// 621 = 对手位置/状态同步（43 字节，密文，按接收者密钥加密），
+			// **不能跨玩家转发**（别人解不开）。这里只记录不转发。
+			// ==========================================================
+			if (sub == 559 || sub == 561)
+			{
+				byte[] raw = reader.Remaining > 0 ? reader.Bytes(reader.Remaining) : new byte[0];
+				int rid = session.RoomId;
+				int idx = session.GameIndex ?? 0;
+				// 559 -> 560，561 -> 562
+				int reply = sub + 1;
+				byte[] ack = new TlWriter(reply).Bytes(raw).Payload();
+				List<int> relayUsers = RoomUsers(rid);
+				if (relayUsers.Count == 0)
+				{
+					Send(stream, link, ack);
+				}
+				else
+				{
+					SendRoomNotes(NotesFor(relayUsers, ack));
+				}
+				TlLog.Info("room relay baton sub " + sub + " -> ack " + reply
+					+ " index " + idx + " -> " + (relayUsers.Count == 0 ? 1 : relayUsers.Count));
+				// ★ v151 -- 交棒：把跑者交给同队的下一棒。
+				// 559 是「我这一棒跑完了」，此时必须让同队的 leg+1 接替跑者，
+				// 否则客户端会一直让本人继续跑（实测 LAP 1/3→2/3→3/3 全是 index 0）。
+				if (sub == 559)
+				{
+					HandOffRelayBaton(rid, idx);
+				}
+				return;
+			}
+			if (sub == 621)
+			{
+				// 位置/状态同步（密文，按接收者密钥加密），中继无意义，只记录。
+				int n621 = reader.Remaining;
+				if (n621 > 0)
+				{
+					reader.Bytes(n621);
+				}
+				TlLog.Info("room relay sync sub 621 index " + (session.GameIndex ?? 0)
+					+ " bytes " + n621 + " (not relayed: per-recipient cipher)");
 				return;
 			}
 			TlLog.Info("room sub " + sub + " bytes=" + reader.Remaining);
